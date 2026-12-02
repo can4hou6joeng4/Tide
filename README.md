@@ -1,6 +1,6 @@
 <h1 align="center">Tide</h1>
 
-<p align="center"><em>如潮汐般守时 —— 掘金每日签到 · 免费抽奖 · Telegram 播报</em></p>
+<p align="center"><em>如潮汐般守时 —— 掘金每日签到 · 免费抽奖 · 福利兑换 · Telegram 播报</em></p>
 
 <p align="center">
   <a href="https://github.com/can4hou6joeng4/Tide/actions/workflows/juejin-checkin.yml"><img src="https://img.shields.io/github/actions/workflow/status/can4hou6joeng4/Tide/juejin-checkin.yml?style=flat-square&label=daily%20run" alt="daily run"></a>
@@ -13,7 +13,7 @@
 
 ## 为什么叫 Tide
 
-潮汐每天准时涨落,从不缺席。Tide 也一样:每天 09:14 准时出海,替你完成掘金签到与免费抽奖,把收成播报到 Telegram;失败了会自己留下线索、发出警报,并保证第二天照常涨潮。
+Tide 每天计划于北京时间 09:14 执行掘金签到、免费抽奖，以及可选的福利兑换，并把结果播报到 Telegram。GitHub Actions 定时任务可能延迟，不适合需要精确卡点的抢兑。
 
 相关项目：[Buoy](https://github.com/can4hou6joeng4/Buoy) —— AnyRouter 多账号自动签到。
 
@@ -21,7 +21,8 @@
 
 - ⚓ **每日签到** — 自动完成掘金每日签到,已签过会识别并跳过
 - 🎰 **免费抽奖** — 仅在当天有免费次数时抽,不消耗矿石;抽奖失败不影响签到结果
-- 📣 **Telegram 播报** — 矿石、连签天数、奖品一目了然;完全可选,支持群组话题
+- 🎁 **福利兑换** — 检查指定奖品库存、资格、价格与地址后再兑换；成功一次后停止，结果未知时当天不再重试
+- 📣 **Telegram 播报** — 签到、抽奖与兑换结果分区显示；支持群组话题、HTML 转义与运行详情链接
 - 🛟 **失败兜底** — 主流程失败时仍会发出兜底通知,并把页面截图/HTML 上传到 Actions artifacts 供排查
 - 🔁 **永不搁浅** — 每次运行自动重置 GitHub「60 天不活跃即停用定时任务」的计时器,无需人工保活
 
@@ -30,7 +31,8 @@
 ```text
 cron 09:14 (UTC+8) ─▶ GitHub Actions ─▶ Playwright 无头 Chromium(带反自动化检测缓解)
                                            ├─ 签到页:读取今日状态 → 点击签到 → 校验接口响应
-                                           └─ 抽奖页:有免费次数才抽
+                                           ├─ 抽奖页:有免费次数才抽
+                                           └─ 福利页:库存/资格/余额/地址检查 → 最多兑换一次
                                                 │
                           运行摘要 juejin-run-summary.json
                                                 │
@@ -48,7 +50,8 @@ cron 09:14 (UTC+8) ─▶ GitHub Actions ─▶ Playwright 无头 Chromium(带�
 3. 新建仓库 Secret:`JUEJIN_COOKIE`,粘贴浏览器登录掘金后的完整 Cookie(也接受只填裸 `sessionid` 值,脚本会自动补齐前缀)。
 4. 如需 Telegram 通知,再新增两个 Secret:`TELEGRAM_BOT_TOKEN`、`TELEGRAM_CHAT_ID`。
 5. 群组话题场景可在 `Variables` 里新增 `TELEGRAM_MESSAGE_THREAD_ID`;需要自定义浏览器标识时再新增 `JUEJIN_USER_AGENT`。
-6. 进入 `Actions -> Juejin Daily Automation`,手动执行一次确认配置正确。
+6. 进入 `Actions -> Juejin Daily Automation`，先选择 `redeem-check` 验证兑换检查与通知；此模式不签到、不抽奖、不提交兑换。选择 `daily` 则执行全部任务。定时任务使用 `daily`。
+7. 需要启用实际兑换时，在 Actions **Variables** 中配置 `JUEJIN_REDEEM_ENABLED=true`，并确认当前收货地址，详见下文。
 
 ## 环境变量
 
@@ -62,6 +65,39 @@ cron 09:14 (UTC+8) ─▶ GitHub Actions ─▶ Playwright 无头 Chromium(带�
 | `JUEJIN_HEADLESS` | 可选 | 本地默认 `false`(有头便于观察);GitHub Actions 上以 `true` 无头运行 |
 
 不需要 Telegram 通知时,所有 `TELEGRAM_*` 变量都可以不传,脚本会跳过通知环节,不影响签到和抽奖主流程。
+
+## 福利兑换
+
+默认目标是「富光吨杯桶-随机颜色」，矿石价格上限为 400000。兑换是扣矿石的操作，默认关闭，需设置 `JUEJIN_REDEEM_ENABLED=true` 才会在每日任务中执行。已兑换过该奖品时，后续运行跳过。
+
+| 配置 | 存放位置 | 默认与用途 |
+|---|---|---|
+| `JUEJIN_REDEEM_ENABLED` | Actions Variable | 默认关闭，填 `true` 开启 |
+| `JUEJIN_REDEEM_TARGET` | Actions Variable | 默认「富光吨杯桶-随机颜色」，精确匹配名称 |
+| `JUEJIN_REDEEM_MAX_POINTS` | Actions Variable | 默认 `400000`，超过上限不兑换 |
+| `JUEJIN_REDEEM_ADDRESS` | Actions Secret | 可选，当前确认的收货地址 JSON |
+| `JUEJIN_REDEEM_DRY_RUN` | 本地环境变量 | `true` 只检查，不提交兑换 |
+
+收货地址格式为 `{"receive_name":"姓名","receive_phone":"电话","receive_address":"详细地址"}`。也可以在掘金福利页保存当前地址，脚本会读取站内保存的数据。**不会从历史订单自动复用旧地址**。地址缺失时通知补充，不扣矿石；地址和电话不会进入兑换日志、通知、状态文件或调试快照。
+
+真实兑换仅允许在默认分支执行；非默认分支手动选择 `daily` 也会强制降为只检查。检查任务与每日任务使用独立的并发组，检查任务不保存缓存，避免覆盖每日任务的尝试状态。命令行只接受明确支持的参数，未知参数会直接退出。
+
+先执行 `npm run redeem:check`，或在 Actions 手动选择同名模式，验证 Cookie、站点访问与 Telegram。此模式强制只检查。资格未解锁（接口错误码 `7013`）、当天售罄、余额不足都属于明确跳过；网络中断、无效响应或风控会停止操作并通知。GitHub runner 是否能被掘金接受，需要实际运行确认；不会自动处理验证码或绕过拦截。
+
+兑换前先记录北京时间当天的尝试，持久化失败则不发兑换请求。成功后记录完成标记；即使本地标记丢失，仍会分页检查站内已有奖品记录，避免重复领取。历史记录或福利列表超过 1000 条、分页不完整或状态文件损坏时，会停止兑换并通知，不会跳过剩余检查。同一 runner 的尝试状态保存在 `.juejin-redeem-state/`，Actions 用 cache 跨次运行保存；缓存不包含账号、Cookie 或地址。**Actions cache 可能被清理或保存失败，并非严格的事务存储**；结果未知时应先人工核对站内「我的收获」，不要清缓存强制重跑。
+
+Telegram 中会增加如下分区（示例）：
+
+```text
+🎁 福利兑换
+富光吨杯桶-随机颜色
+⏭️ 尚未获得高活跃用户兑换资格
+• 所需矿石：400000
+• 今日剩余：0
+• 接口状态：7013
+```
+
+常用接口均为 `https://api.juejin.cn` 下的正常网页请求：`get_benefit_page` 查库存、`check_benefit_eligibility` 查资格、`get_benefit` 查详情、`publish_benefit_history` 提交兑换。请求通过网页内 `fetch` 发出，使用浏览器登录态，不手写签名。
 
 ## Telegram 配置
 

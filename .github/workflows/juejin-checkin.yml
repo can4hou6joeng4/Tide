@@ -2,8 +2,16 @@ name: Juejin Daily Automation
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "redeem-check 只检查兑换；daily 执行全部每日任务"
+        type: choice
+        options:
+          - redeem-check
+          - daily
+        default: redeem-check
   schedule:
-    # 09:14 Asia/Shanghai
+    # 09:14 Asia/Shanghai；GitHub 定时调度可能延迟，不保证抢到每日库存。
     - cron: "14 1 * * *"
 
 permissions:
@@ -11,12 +19,13 @@ permissions:
   actions: write
 
 concurrency:
-  group: juejin-daily-checkin
+  group: juejin-${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (inputs.mode || 'daily') || 'redeem-check' }}
   cancel-in-progress: false
 
 jobs:
   checkin:
-    runs-on: ubuntu-latest
+    # 锁定与当前 Playwright 兼容的系统，避免 ubuntu-latest 升级破坏浏览器安装。
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - name: Checkout repository
@@ -25,24 +34,53 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v5
         with:
-          node-version: "20"
+          node-version: "22"
           cache: "npm"
 
-      - name: Install dependencies
-        run: npm ci
+      - name: Install dependencies and run tests
+        run: |
+          npm ci
+          npm test
+
+      - name: Restore redemption state
+        uses: actions/cache/restore@v4
+        with:
+          path: .juejin-redeem-state/
+          key: tide-redeem-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            tide-redeem-v1-
 
       - name: Install Playwright browser
         run: npx playwright install --with-deps chromium
 
       - name: Run Juejin daily task
         env:
+          # 非默认分支只允许检查，避免分支隔离的缓存造成重复扣矿石。
+          TASK_MODE: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (inputs.mode || 'daily') || 'redeem-check' }}
           JUEJIN_COOKIE: ${{ secrets.JUEJIN_COOKIE }}
           JUEJIN_USER_AGENT: ${{ vars.JUEJIN_USER_AGENT }}
+          JUEJIN_REDEEM_ENABLED: ${{ vars.JUEJIN_REDEEM_ENABLED }}
+          JUEJIN_REDEEM_TARGET: ${{ vars.JUEJIN_REDEEM_TARGET }}
+          JUEJIN_REDEEM_MAX_POINTS: ${{ vars.JUEJIN_REDEEM_MAX_POINTS }}
+          JUEJIN_REDEEM_ADDRESS: ${{ secrets.JUEJIN_REDEEM_ADDRESS }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_MESSAGE_THREAD_ID: ${{ vars.TELEGRAM_MESSAGE_THREAD_ID }}
           JUEJIN_HEADLESS: "true"
-        run: npm run checkin
+        run: |
+          case "$TASK_MODE" in
+            redeem-check) npm run redeem:check ;;
+            daily) npm run checkin ;;
+            *) exit 2 ;;
+          esac
+
+      # 结果未知时同样保存当天的尝试记录，不在通知失败后再次购买。
+      - name: Save redemption state
+        if: always() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (inputs.mode || 'daily') == 'daily'
+        uses: actions/cache/save@v4
+        with:
+          path: .juejin-redeem-state/
+          key: tide-redeem-v1-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Send fallback Telegram notification
         if: failure()
@@ -50,11 +88,9 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_MESSAGE_THREAD_ID: ${{ vars.TELEGRAM_MESSAGE_THREAD_ID }}
-          GITHUB_SERVER_URL: ${{ github.server_url }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-          GITHUB_RUN_ID: ${{ github.run_id }}
         run: npm run notify:fallback
 
+      # 兑换页不会保存截图/HTML；这里只上传签到、免费抽奖的调试快照。
       - name: Upload debug artifacts
         if: always()
         uses: actions/upload-artifact@v4
@@ -64,7 +100,6 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      # 调用 enable 重置 GitHub 60 天不活跃自动停用 schedule 的计时器
       - name: Keep scheduled workflow alive
         if: always()
         env:

@@ -39,7 +39,16 @@ Recommended checks before opening a pull request:
 
 ```bash
 node --check scripts/juejin-checkin.mjs
+node --check scripts/juejin-redeem.mjs
 npm test
+npm run redeem:check
+```
+
+`redeem:check` only checks redemption conditions and sends the configured notification. It never signs in for rewards, draws a prize, or submits a redemption. Use this mode to validate credentials before enabling paid redemption.
+
+The full daily task is:
+
+```bash
 npm run checkin
 ```
 
@@ -75,7 +84,7 @@ ci: 新增 GitHub Actions 定时任务
 ## GitHub Actions Notes
 
 - Pull requests run a lightweight CI workflow that installs dependencies, validates workflow YAML, checks script syntax, and runs unit tests.
-- The workflow runs on `ubuntu-latest`.
+- The workflows use `ubuntu-24.04` to match the pinned Playwright browser support; do not switch to `ubuntu-latest` without checking compatibility.
 - Playwright Chromium is installed at runtime.
 - The daily task runs headless (`JUEJIN_HEADLESS=true`) with anti-automation mitigations; on failure it uploads debug snapshots (screenshot and HTML) as artifacts.
 - Every run resets GitHub's 60-day inactivity timer for scheduled workflows via the workflow enable API.

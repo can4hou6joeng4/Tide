@@ -6,3 +6,4 @@ debug/
 .DS_Store
 juejin-run-summary.json
 .telegram-notification-sent
+.juejin-redeem-state/
