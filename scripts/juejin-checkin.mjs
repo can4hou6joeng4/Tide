@@ -3,6 +3,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
+import { runRedemption, formatRedemptionLines } from "./juejin-redeem.mjs";
 
 const TELEGRAM_BASE_URL = "https://api.telegram.org";
 const DEFAULT_USER_AGENT =
@@ -259,6 +260,7 @@ function buildDefaultSummary() {
     status: "success",
     checkIn: null,
     lottery: null,
+    redemption: null,
     points: null,
     errorMessage: ""
   };
@@ -545,6 +547,100 @@ async function runLottery(context, summary) {
   }
 }
 
+async function runRedeem(context, summary) {
+  if (!parseBooleanEnv("JUEJIN_REDEEM_ENABLED")) {
+    summary.redemption = { status: "disabled", message: "未启用福利兑换" };
+    return;
+  }
+
+  let address;
+  const configuredAddress = getEnv("JUEJIN_REDEEM_ADDRESS");
+  if (configuredAddress) {
+    try {
+      address = JSON.parse(configuredAddress);
+      if (!address || typeof address !== "object" || Array.isArray(address)) throw new Error();
+    } catch {
+      throw new Error("收货地址配置无效，请检查 JUEJIN_REDEEM_ADDRESS Secret");
+    }
+  }
+  const maxPoints = Number(getEnv("JUEJIN_REDEEM_MAX_POINTS") || "400000");
+  if (!Number.isSafeInteger(maxPoints) || maxPoints <= 0) {
+    throw new Error("JUEJIN_REDEEM_MAX_POINTS 必须是正整数");
+  }
+
+  const page = await context.newPage();
+  const query = { aid: "2608", spider: "0" };
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (url.origin !== "https://api.juejin.cn") return;
+    // 只复用网页已生成的设备标识，不读取 Cookie 或持久化签名参数。
+    const uuid = url.searchParams.get("uuid");
+    if (uuid) query.uuid = uuid;
+  });
+  try {
+    const listReady = page.waitForResponse((response) => {
+      const url = new URL(response.url());
+      return url.origin === "https://api.juejin.cn" &&
+        url.pathname === "/growth_api/v1/get_benefit_page";
+    }, { timeout: 25000 }).catch(() => null);
+    await page.goto("https://juejin.cn/user/center/welfare?type=1", {
+      waitUntil: "domcontentloaded", timeout: 45000
+    });
+    await listReady;
+    await ensurePageHealthy(page, "福利兑换");
+
+    const callApi = (pathname, body, method = body === undefined ? "GET" : "POST") => page.evaluate(
+      async ({ pathname, body, method, query }) => {
+        const url = new URL(pathname, "https://api.juejin.cn");
+        for (const [key, value] of Object.entries(query)) url.searchParams.set(key, value);
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 15000);
+        try {
+          const response = await fetch(url.href, {
+            method, credentials: "include", signal: controller.signal,
+            headers: { "Content-Type": "application/json" },
+            ...(method === "GET" ? {} : { body: JSON.stringify(body ?? {}) })
+          });
+          if (!response.ok) throw new Error();
+          const result = await response.json();
+          if (!result || typeof result.err_no !== "number") throw new Error();
+          return result;
+        } catch {
+          // 不让请求 URL、响应正文、地址或 Cookie 进入日志。
+          throw new Error("掘金接口请求未能完成或响应无效");
+        } finally {
+          clearTimeout(timer);
+        }
+      }, { pathname, body, method, query }
+    );
+
+    summary.redemption = await runRedemption({
+      callApi,
+      enabled: true,
+      dryRun: parseBooleanEnv("JUEJIN_REDEEM_DRY_RUN"),
+      targetName: getEnv("JUEJIN_REDEEM_TARGET") || "富光吨杯桶-随机颜色",
+      maxPoints,
+      address,
+      stateFile: getEnv("JUEJIN_REDEEM_STATE_PATH") ||
+        path.join(PROJECT_ROOT, ".juejin-redeem-state", "state.json")
+    });
+    console.log(`福利兑换：${summary.redemption.message}`);
+    // 兑换后刷新余额，避免播报兑换前的旧余额；失败则省略余额。
+    if (summary.redemption.attempted) {
+      summary.points = null;
+      try {
+        const points = await callApi("/growth_api/v1/get_cur_point", undefined, "GET");
+        if (points.err_no === 0) summary.points = toNumber(points.data);
+      } catch {}
+    }
+  } catch {
+    throw new Error("福利兑换检查失败，请检查登录态、地址配置或站点访问状态");
+  } finally {
+    // 兑换页不生成截图或 HTML artifact，避免收货信息随公开仓库日志泄露。
+    await page.close().catch(() => {});
+  }
+}
+
 function getRunUrl() {
   const serverUrl = getEnv("GITHUB_SERVER_URL");
   const repository = getEnv("GITHUB_REPOSITORY");
@@ -659,6 +755,11 @@ function buildTelegramMessage(summary) {
   lines.push("");
   lines.push("🎰 <b>抽奖</b>");
   lines.push(...buildLotteryLines(summary));
+  if (summary.redemption) {
+    lines.push("");
+    lines.push("🎁 <b>福利兑换</b>");
+    lines.push(...formatRedemptionLines(summary.redemption));
+  }
 
   if (typeof summary.points === "number") {
     lines.push("");
@@ -716,7 +817,8 @@ async function sendTelegramNotification(summary) {
     headers: {
       "Content-Type": "application/json"
     },
-    body: JSON.stringify(payload)
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(15000)
   });
 
   const result = await parseJsonResponse(response, "Telegram Bot API");
@@ -766,6 +868,7 @@ async function runWorkflowWithDependencies({
   createBrowserContext: createContext,
   runCheckIn: runCheckInTask,
   runLottery: runLotteryTask,
+  runRedeem: runRedeemTask,
   sendTelegramNotification: sendNotification,
   recordSummary: recordRunSummary = recordSummary,
   markNotificationSent: markSent = markNotificationSent,
@@ -801,6 +904,23 @@ async function runWorkflowWithDependencies({
     }
   }
 
+  // 签到或免费抽奖失败，不妨碍独立检查福利兑换。
+  if (context && runRedeemTask) {
+    try {
+      await runRedeemTask(context, summary);
+      if (["failed", "unknown"].includes(summary.redemption?.status)) {
+        summary.status = "failed";
+        summary.errorMessage ||= "福利兑换未能完成，请查看兑换状态";
+      }
+    } catch {
+      summary.redemption = { status: "failed", message: "兑换检查失败，请检查登录态或配置" };
+      summary.status = "failed";
+      summary.errorMessage ||= "福利兑换检查失败";
+    }
+  } else if (!context && runRedeemTask) {
+    summary.redemption = { status: "failed", message: "浏览器未能启动，未执行兑换" };
+  }
+
   await context?.close().catch(() => {});
   await browser?.close().catch(() => {});
 
@@ -831,6 +951,7 @@ async function runWorkflow() {
     createBrowserContext,
     runCheckIn,
     runLottery,
+    runRedeem,
     sendTelegramNotification,
     recordSummary,
     markNotificationSent,
@@ -838,9 +959,36 @@ async function runWorkflow() {
   });
 }
 
+function parseCommand(args) {
+  if (args.length === 0) return "daily";
+  if (args.length === 1 && ["notify:fallback", "redeem:check", "redeem-check"].includes(args[0])) {
+    return args[0] === "redeem-check" ? "redeem:check" : args[0];
+  }
+  throw new Error("未知命令；仅支持无参数、redeem:check 或 notify:fallback");
+}
+
 async function runCli() {
-  if (process.argv[2] === "notify:fallback") {
+  const command = parseCommand(process.argv.slice(2));
+  if (command === "notify:fallback") {
     return runFallbackNotification();
+  }
+  if (command === "redeem:check") {
+    process.env.JUEJIN_REDEEM_ENABLED = "true";
+    process.env.JUEJIN_REDEEM_DRY_RUN = "true";
+    return runWorkflowWithDependencies({
+      createBrowserContext,
+      runCheckIn: async (_context, summary) => {
+        summary.checkIn = { status: "skipped", message: "只检查兑换，未执行签到" };
+      },
+      runLottery: async (_context, summary) => {
+        summary.lottery = { status: "skipped", message: "只检查兑换，未执行抽奖" };
+      },
+      runRedeem,
+      sendTelegramNotification,
+      recordSummary,
+      markNotificationSent,
+      buildDefaultSummary
+    });
   }
 
   return runWorkflow();
@@ -858,6 +1006,8 @@ export {
   buildTelegramMessage,
   ensurePageHealthy,
   parseCookieString,
+  parseCommand,
+  runRedeem,
   runFallbackNotification,
   runWorkflow,
   runWorkflowWithDependencies
