@@ -18,6 +18,8 @@ function dependencies(overrides = {}) {
     runCheckIn: async (_context, summary) => { summary.checkIn = { status: "success", message: "已签到" }; },
     runLottery: async (_context, summary) => { summary.lottery = { status: "skipped", message: "免费次数已用完" }; },
     runRedeem: async (_context, summary) => { summary.redemption = { status: "ineligible", message: "尚未解锁高活资格", name: "富光吨杯桶-随机颜色", errNo: 7013, stock: 0, price: 400000 }; },
+    readAccountSnapshot: async () => ({ points: 474217, counts: { cont_count: 2, sum_count: 1445 } }),
+    writeRunReport: async () => {},
     sendTelegramNotification: async () => {},
     recordSummary: async () => {},
     markNotificationSent: async () => {},
@@ -50,6 +52,8 @@ test("资格不满足是明确跳过，通知保留错误码和库存", async ()
   assert.match(message, /7013/);
   assert.match(message, /400000|400,000/);
   assert.match(message, /富光吨杯桶/);
+  assert.match(message, /任务完成 · 暂无兑换资格，本次未提交/);
+  assert.equal(notified.points, 474217);
 });
 
 test("兑换结果未知不能被总体成功掩盖，也不能丢失通知", async () => {

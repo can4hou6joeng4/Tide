@@ -403,18 +403,18 @@ function escapeHtml(value) {
 }
 
 /** 只格式化白名单信息；忽略任意原始响应、异常对象及收件信息。 */
-export function formatRedemptionLines(result) {
+export function formatRedemptionLines(result, escape = escapeHtml) {
   if (!isObject(result)) return ["兑换：兑换结果无效"];
   const status = Object.hasOwn(MESSAGES, result.status) ? result.status : "failed";
   // 核心结果的 message 已采用固定分类文案，仍需转义 Telegram HTML。
   const message = typeof result.message === "string" ? result.message : MESSAGES[status];
-  const lines = [`兑换：${escapeHtml(message)}`];
-  if (typeof result.name === "string") lines.push(`目标奖品：${escapeHtml(result.name)}`);
+  const lines = [`兑换：${escape(message)}`];
+  if (typeof result.name === "string") lines.push(`目标奖品：${escape(result.name)}`);
   if (typeof result.price === "number" && nonnegativeNumber(result.price) !== null) {
-    lines.push(`兑换价格：${escapeHtml(result.price)} 矿石`);
+    lines.push(`兑换价格：${escape(result.price)} 矿石`);
   }
   if (typeof result.stock === "number" && nonnegativeNumber(result.stock) !== null) {
-    lines.push(`今日库存：${escapeHtml(result.stock)}`);
+    lines.push(`今日库存：${escape(result.stock)}`);
   }
   if (Number.isSafeInteger(result.errNo)) lines.push(`错误码：${result.errNo}`);
   if (result.attempted === true) lines.push("今日已提交兑换尝试");

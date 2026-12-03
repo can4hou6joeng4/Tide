@@ -53,7 +53,8 @@ jobs:
       - name: Install Playwright browser
         run: npx playwright install --with-deps chromium
 
-      - name: Run Juejin daily task
+      - name: Run Juejin task
+        id: juejin
         env:
           # 非默认分支只允许检查，避免分支隔离的缓存造成重复扣矿石。
           TASK_MODE: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (inputs.mode || 'daily') || 'redeem-check' }}
@@ -85,10 +86,28 @@ jobs:
       - name: Send fallback Telegram notification
         if: failure()
         env:
+          TASK_MODE: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (inputs.mode || 'daily') || 'redeem-check' }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_MESSAGE_THREAD_ID: ${{ vars.TELEGRAM_MESSAGE_THREAD_ID }}
         run: npm run notify:fallback
+
+      # 主脚本没留下运行摘要时，在 Job Summary 明确说明本轮没有结果，
+      # 避免被读成已执行或沿用上一轮数据。
+      - name: Note missing run summary in job summary
+        if: always()
+        run: |
+          if [ ! -f juejin-run-summary.json ]; then
+            {
+              echo "## 本轮无运行摘要"
+              echo ""
+              if [ "${{ steps.juejin.outcome }}" = "skipped" ]; then
+                echo "依赖安装或测试步骤失败，本次未执行签到、抽奖或兑换。"
+              else
+                echo "任务未正常完成收尾，签到、抽奖和兑换结果未确认；请查看日志与调试快照。"
+              fi
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       # 兑换页不会保存截图/HTML；这里只上传签到、免费抽奖的调试快照。
       - name: Upload debug artifacts

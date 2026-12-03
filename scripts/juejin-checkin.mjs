@@ -1,8 +1,7 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { chromium } from "playwright";
 import { runRedemption, formatRedemptionLines } from "./juejin-redeem.mjs";
 
 const TELEGRAM_BASE_URL = "https://api.telegram.org";
@@ -84,6 +83,9 @@ function getNotificationMarkerPath() {
 async function recordSummary(summary) {
   const payload = {
     updatedAt: new Date().toISOString(),
+    // 运行身份用于兜底通知拒绝上一轮遗留的摘要。
+    runId: getEnv("GITHUB_RUN_ID") || null,
+    runAttempt: getEnv("GITHUB_RUN_ATTEMPT") || null,
     summary
   };
 
@@ -91,11 +93,25 @@ async function recordSummary(summary) {
 }
 
 async function markNotificationSent() {
-  writeFileSync(getNotificationMarkerPath(), `${new Date().toISOString()}\n`, "utf8");
+  writeFileSync(
+    getNotificationMarkerPath(),
+    `${JSON.stringify({ runId: getEnv("GITHUB_RUN_ID") || null, sentAt: new Date().toISOString() })}\n`,
+    "utf8"
+  );
 }
 
 function hasNotificationSent() {
-  return existsSync(getNotificationMarkerPath());
+  const markerPath = getNotificationMarkerPath();
+  if (!existsSync(markerPath)) return false;
+  const runId = getEnv("GITHUB_RUN_ID");
+  if (!runId) return true;
+  try {
+    const marker = JSON.parse(readFileSync(markerPath, "utf8"));
+    // 旧格式或上一轮的标记不能抑制本轮兜底通知。
+    return marker?.runId === runId;
+  } catch {
+    return false;
+  }
 }
 
 function toNumber(value) {
@@ -258,10 +274,17 @@ function formatLotterySummary(data, freeCountAfter) {
 function buildDefaultSummary() {
   return {
     status: "success",
+    mode: getEnv("TASK_MODE") === "redeem-check" ? "redeem-check" : "daily",
+    trigger: getEnv("GITHUB_EVENT_NAME") || "local",
+    startedAt: new Date().toISOString(),
+    finishedAt: null,
     checkIn: null,
     lottery: null,
     redemption: null,
     points: null,
+    pointsCheckedAt: null,
+    counts: null,
+    warnings: [],
     errorMessage: ""
   };
 }
@@ -348,6 +371,8 @@ async function captureDiagnostics(page, label) {
 }
 
 async function createBrowserContext() {
+  // 延迟加载 Playwright：依赖安装失败时，notify:fallback 仍能发出兜底通知。
+  const { chromium } = await import("playwright");
   const cookie = getRequiredEnv("JUEJIN_COOKIE");
   const headless = parseBooleanEnv("JUEJIN_HEADLESS", false);
   const browser = await chromium.launch({
@@ -427,7 +452,7 @@ async function runCheckIn(context, summary) {
     if (todayStatus === true || buttonText.includes("今日已签到")) {
       summary.checkIn = {
         status: "already_checked_in",
-        message: "今天已经签到过了",
+        message: "今日已签到，本次未提交签到",
         counts: initialCounts
       };
       console.log(summary.checkIn.message);
@@ -442,10 +467,10 @@ async function runCheckIn(context, summary) {
     );
     const countsAfterPromise = waitForJuejinResponse(page, {
       pathname: "/growth_api/v1/get_counts"
-    }).catch(() => initialCounts);
+    }).catch(() => null);
     const pointAfterPromise = waitForJuejinResponse(page, {
       pathname: "/growth_api/v1/get_cur_point"
-    }).catch(() => initialPoint);
+    }).catch(() => null);
 
     await button.click();
 
@@ -463,7 +488,7 @@ async function runCheckIn(context, summary) {
 
     summary.checkIn = {
       status: "success",
-      message: formatCheckInSummary(checkInData, countsAfter, summary.points),
+      message: formatCheckInSummary(checkInData, countsAfter, pointAfter),
       data: checkInData,
       counts: countsAfter
     };
@@ -516,7 +541,7 @@ async function runLottery(context, summary) {
     );
     const configAfterPromise = waitForJuejinResponse(page, {
       pathname: "/growth_api/v1/lottery_config/get"
-    }).catch(() => config);
+    }).catch(() => null);
 
     await page.evaluate(() => {
       const target = document.querySelectorAll(".turntable-item.lottery")[0];
@@ -624,20 +649,72 @@ async function runRedeem(context, summary) {
       stateFile: getEnv("JUEJIN_REDEEM_STATE_PATH") ||
         path.join(PROJECT_ROOT, ".juejin-redeem-state", "state.json")
     });
-    console.log(`福利兑换：${summary.redemption.message}`);
-    // 兑换后刷新余额，避免播报兑换前的旧余额；失败则省略余额。
-    if (summary.redemption.attempted) {
-      summary.points = null;
-      try {
-        const points = await callApi("/growth_api/v1/get_cur_point", undefined, "GET");
-        if (points.err_no === 0) summary.points = toNumber(points.data);
-      } catch {}
-    }
+    console.log(`福利兑换阶段结果：${summary.redemption.message}`);
   } catch {
     throw new Error("福利兑换检查失败，请检查登录态、地址配置或站点访问状态");
   } finally {
     // 兑换页不生成截图或 HTML artifact，避免收货信息随公开仓库日志泄露。
     await page.close().catch(() => {});
+  }
+}
+
+async function readAccountSnapshot(context) {
+  const page = await context.newPage();
+  try {
+    // 所有写操作结束后，通过新页面的正常请求读取余额和签到统计。
+    const pointsPromise = capturePromise(waitForJuejinResponse(page, {
+      pathname: "/growth_api/v1/get_cur_point", timeout: 20000
+    }));
+    const countsPromise = capturePromise(waitForJuejinResponse(page, {
+      pathname: "/growth_api/v1/get_counts", timeout: 20000
+    }));
+    await page.goto("https://juejin.cn/user/center/signin", {
+      waitUntil: "domcontentloaded", timeout: 45000
+    });
+    await ensurePageHealthy(page, "每日签到");
+    const [points, counts] = await Promise.all([pointsPromise, countsPromise]);
+    return {
+      points: points.status === "fulfilled" ? points.value : null,
+      counts: counts.status === "fulfilled" ? counts.value : null
+    };
+  } finally {
+    // 只采集统计数据，不保存可能含个人信息的页面快照。
+    await page.close().catch(() => {});
+  }
+}
+
+function nonnegativeInteger(value) {
+  const number = toNumber(value);
+  return Number.isSafeInteger(number) && number >= 0 ? number : null;
+}
+
+async function refreshAccountSummary(context, summary, readAccount) {
+  // 即使刷新失败，也不能将签到时的余额继续标为当前余额。
+  summary.points = null;
+  summary.pointsCheckedAt = null;
+  summary.counts = null;
+  let snapshot;
+  try {
+    if (context) snapshot = await readAccount(context);
+  } catch {
+    // 使用固定提示，避免把页面、URL 或接口异常正文传入通知。
+  }
+  const points = nonnegativeInteger(snapshot?.points);
+  if (points !== null) {
+    summary.points = points;
+    summary.pointsCheckedAt = new Date().toISOString();
+  } else {
+    summary.warnings.push("最终矿石余额未能核实，未展示旧余额");
+  }
+  const contCount = nonnegativeInteger(snapshot?.counts?.cont_count);
+  const sumCount = nonnegativeInteger(snapshot?.counts?.sum_count);
+  const counts = {};
+  if (contCount !== null) counts.cont_count = contCount;
+  if (sumCount !== null) counts.sum_count = sumCount;
+  if (Object.keys(counts).length > 0) {
+    summary.counts = counts;
+  } else {
+    summary.warnings.push("最终签到统计未能核实");
   }
 }
 
@@ -653,7 +730,9 @@ function getRunUrl() {
   return `${serverUrl}/${repository}/actions/runs/${runId}`;
 }
 
-function formatRunTime() {
+function formatRunTime(timestamp) {
+  const date = new Date(timestamp);
+  if (!Number.isFinite(date.getTime())) return "未知时间";
   return new Intl.DateTimeFormat("zh-CN", {
     timeZone: "Asia/Shanghai",
     year: "numeric",
@@ -663,7 +742,7 @@ function formatRunTime() {
     minute: "2-digit",
     second: "2-digit",
     hour12: false
-  }).format(new Date());
+  }).format(date);
 }
 
 function getTaskStatusIcon(status) {
@@ -681,7 +760,7 @@ function getTaskStatusIcon(status) {
   }
 }
 
-function buildCheckInLines(summary) {
+function buildCheckInLines(summary, escape = escapeHtml) {
   const checkIn = summary.checkIn;
 
   if (!checkIn) {
@@ -689,22 +768,29 @@ function buildCheckInLines(summary) {
   }
 
   const title = checkIn.status === "success" ? "签到成功" : checkIn.message || "未执行";
-  const lines = [`${getTaskStatusIcon(checkIn.status)} ${escapeHtml(title)}`];
+  const lines = [`${getTaskStatusIcon(checkIn.status)} ${escape(title)}`];
   const incrPoint = toNumber(checkIn.data?.incr_point);
-  const contCount = toNumber(checkIn.counts?.cont_count);
+  // 只展示收尾核实的统计，避免把签到前的旧值当成最终数据。
+  const counts = summary.counts;
+  const contCount = toNumber(counts?.cont_count);
+  const sumCount = toNumber(counts?.sum_count);
 
   if (checkIn.status === "success" && incrPoint !== null) {
     lines.push(`• 本次获得：${incrPoint} 矿石`);
   }
 
+  const countPrefix = summary.fallback ? "上次记录" : "";
   if (contCount !== null) {
-    lines.push(`• 连续签到：${contCount} 天`);
+    lines.push(`• ${countPrefix}连续签到：${contCount} 天`);
+  }
+  if (sumCount !== null) {
+    lines.push(`• ${countPrefix}累计签到：${sumCount} 天`);
   }
 
   return lines;
 }
 
-function buildLotteryLines(summary) {
+function buildLotteryLines(summary, escape = escapeHtml) {
   const lottery = summary.lottery;
 
   if (!lottery) {
@@ -712,14 +798,14 @@ function buildLotteryLines(summary) {
   }
 
   const title = lottery.status === "success" ? "免费抽奖成功" : lottery.message || "未执行";
-  const lines = [`${getTaskStatusIcon(lottery.status)} ${escapeHtml(title)}`];
+  const lines = [`${getTaskStatusIcon(lottery.status)} ${escape(title)}`];
   const lotteryName = lottery.data?.lottery_name || lottery.data?.lottery_type_name || "";
   const drawLuckyValue = toNumber(lottery.data?.draw_lucky_value);
   const totalLuckyValue = toNumber(lottery.data?.total_lucky_value);
   const freeCountAfter = toNumber(lottery.freeCountAfter);
 
   if (lottery.status === "success" && lotteryName) {
-    lines.push(`• 奖品：${escapeHtml(lotteryName)}`);
+    lines.push(`• 奖品：${escape(lotteryName)}`);
   }
 
   if (lottery.status === "success" && drawLuckyValue !== null) {
@@ -735,50 +821,146 @@ function buildLotteryLines(summary) {
   }
 
   if (lottery.status === "failed" && lottery.errorMessage) {
-    lines.push(`• 异常：${escapeHtml(truncateText(lottery.errorMessage, 180))}`);
+    lines.push(`• 异常：${escape(truncateText(lottery.errorMessage, 180))}`);
   }
 
   return lines;
 }
 
-function buildTelegramMessage(summary) {
-  const lines = [];
-  const overallIcon = summary.status === "success" ? "🟢" : "🔴";
-  const overallLabel = summary.status === "success" ? "执行成功" : "执行失败";
+function getRunOutcome(summary) {
+  if (summary.redemption?.status === "unknown") {
+    return { icon: "🔴", label: "需要核对 · 兑换结果未知" };
+  }
+  // 先判断业务结果，通知状态只能作为附加信息，不能覆盖业务结论。
+  if (summary.checkIn?.status === "failed" || summary.redemption?.status === "failed") {
+    return { icon: "🔴", label: "任务异常 · 请查看分项结果" };
+  }
+  if (summary.lottery?.status === "failed") {
+    return { icon: "🟡", label: "部分完成 · 抽奖未完成" };
+  }
+  if (summary.notification?.status === "failed") {
+    return { icon: "🟡", label: "任务完成 · 通知发送失败" };
+  }
+  if (summary.mode === "redeem-check") {
+    return { icon: summary.warnings?.length ? "🟡" : "🟢", label: "检查完成 · 未提交兑换" };
+  }
+  // 明确区分“流程正常结束”和“奖品已兑换”，避免把跳过状态读成成功。
+  const redemptionOutcome = {
+    success: ["🟢", "任务完成 · 兑换成功"],
+    already_redeemed: ["🟢", "任务完成 · 已有获得记录，本次未提交"],
+    disabled: ["🟢", "任务完成 · 福利兑换未启用"],
+    sold_out: ["🟡", "任务完成 · 今日已售罄，本次未提交"],
+    ineligible: ["🟡", "任务完成 · 暂无兑换资格，本次未提交"],
+    insufficient_points: ["🟡", "任务完成 · 矿石不足，本次未提交"],
+    address_required: ["🟡", "任务完成 · 缺少收货地址，本次未提交"],
+    attempted_today: ["🟡", "任务完成 · 今日已尝试，本次未重复提交"],
+    dry_run: ["🟡", "任务完成 · 仅演练未兑换"]
+  }[summary.redemption?.status];
+  if (redemptionOutcome) {
+    const [icon, label] = redemptionOutcome;
+    return { icon: icon === "🟢" && summary.warnings?.length ? "🟡" : icon, label };
+  }
+  if (summary.redemption) return { icon: "🟡", label: "任务完成 · 本次未兑换" };
+  // 兜底：状态机出现了未识别为失败的异常，但不能向用户报成功。
+  if (summary.status === "failed") return { icon: "🔴", label: "任务异常 · 请查看分项结果" };
+  return { icon: summary.warnings?.length ? "🟡" : "🟢", label: "任务完成" };
+}
 
-  lines.push("<b>掘金每日任务播报</b>");
-  lines.push(`${overallIcon} <b>${overallLabel}</b>`);
-  lines.push(`🕒 <b>执行时间</b>：${escapeHtml(formatRunTime())}`);
+function escapeMarkdown(value) {
+  return escapeHtml(value).replace(/[\\`*_{}\[\]()#+.!|\-]/g, "\\$&");
+}
+
+function buildRunReport(summary, format = "telegram") {
+  const markdown = format === "markdown";
+  const plain = format === "text";
+  const escape = plain ? String : markdown ? escapeMarkdown : escapeHtml;
+  const bold = (text) => plain ? text : markdown ? `**${text}**` : `<b>${text}</b>`;
+  const code = (text) => plain ? text : markdown ? `\`${text}\`` : `<code>${text}</code>`;
+  const lines = [];
+  const outcome = getRunOutcome(summary);
+  const checkOnly = summary.mode === "redeem-check";
+  const title = checkOnly ? "掘金兑换检查播报" : "掘金每日任务播报";
+  const trigger = { schedule: "定时调度", workflow_dispatch: "手动触发", local: "本地运行" }[summary.trigger] || "其他触发";
+
+  lines.push(bold(title));
+  lines.push(`${outcome.icon} ${bold(outcome.label)}`);
+  if (summary.fallback) {
+    lines.push("本条为兜底通知：主任务或主通知未正常完成，以下保留最后一次记录的结果。");
+  } else if (summary.notification?.status === "failed") {
+    lines.push("通知：主 Telegram 通知发送失败，兜底步骤将补发。");
+  }
+  lines.push(`运行模式：${checkOnly ? "仅检查兑换（不签到、不抽奖、不提交兑换）" : "每日任务"}`);
+  lines.push(`触发方式：${trigger}`);
+  if (summary.startedAt) lines.push(`🕒 ${bold("任务开始（北京时间）")}：${formatRunTime(summary.startedAt)}`);
+  if (summary.finishedAt) lines.push(`🕒 ${bold("任务操作结束（北京时间）")}：${formatRunTime(summary.finishedAt)}`);
+  if (!summary.startedAt && !summary.finishedAt) {
+    lines.push(`🕒 ${bold("通知生成（北京时间）")}：${formatRunTime(new Date().toISOString())}`);
+  }
   lines.push("");
-  lines.push("📅 <b>签到</b>");
-  lines.push(...buildCheckInLines(summary));
+  lines.push(`📅 ${bold("签到")}`);
+  lines.push(...buildCheckInLines(summary, escape));
   lines.push("");
-  lines.push("🎰 <b>抽奖</b>");
-  lines.push(...buildLotteryLines(summary));
+  lines.push(`🎰 ${bold("抽奖")}`);
+  lines.push(...buildLotteryLines(summary, escape));
   if (summary.redemption) {
     lines.push("");
-    lines.push("🎁 <b>福利兑换</b>");
-    lines.push(...formatRedemptionLines(summary.redemption));
+    lines.push(`🎁 ${bold("福利兑换")}`);
+    lines.push(...formatRedemptionLines(summary.redemption, escape));
   }
 
-  if (typeof summary.points === "number") {
+  lines.push("");
+  if (nonnegativeInteger(summary.points) !== null && summary.pointsCheckedAt) {
+    const balanceLabel = summary.fallback ? "上次记录矿石余额" : "最终矿石余额";
+    const checkedLabel = summary.fallback ? "上次记录核实时间" : "余额核实（北京时间）";
+    lines.push(`🪙 ${bold(balanceLabel)}：${code(String(summary.points))}`);
+    lines.push(`${checkedLabel}：${formatRunTime(summary.pointsCheckedAt)}`);
+  } else {
+    lines.push(`🪙 ${bold(summary.fallback ? "上次记录矿石余额" : "最终矿石余额")}：未能核实`);
+  }
+  const warnings = Array.isArray(summary.warnings) ? summary.warnings : [];
+  if (warnings.length) {
     lines.push("");
-    lines.push(`🪙 <b>当前矿石</b>：<code>${summary.points}</code>`);
+    lines.push(`⚠️ ${bold("数据核实提示")}`);
+    lines.push(...warnings.map((warning) => `• ${escape(warning)}`));
   }
-
   if (summary.errorMessage) {
     lines.push("");
-    lines.push("⚠️ <b>异常信息</b>");
-    lines.push(`<pre>${escapeHtml(truncateText(summary.errorMessage))}</pre>`);
+    lines.push(`⚠️ ${bold("异常信息")}`);
+    const error = truncateText(summary.errorMessage);
+    lines.push(plain ? error : `<pre>${escapeHtml(error)}</pre>`);
   }
 
   const runUrl = getRunUrl();
   if (runUrl) {
     lines.push("");
-    lines.push(`🔗 <a href="${escapeHtml(runUrl)}">查看 GitHub Actions 运行详情</a>`);
+    lines.push(plain ? `GitHub Actions 运行详情：${runUrl}` : `🔗 <a href="${escapeHtml(runUrl)}">查看 GitHub Actions 运行详情</a>`);
   }
+  return lines.join(markdown ? "  \n" : "\n");
+}
 
-  return lines.join("\n");
+function buildTelegramMessage(summary) {
+  return buildRunReport(summary);
+}
+
+function buildActionsSummary(summary) {
+  return buildRunReport(summary, "markdown");
+}
+
+function writeRunReport(summary) {
+  // 展示报告失败不能反过来影响任务结果，因此日志与摘要写入各自容错。
+  try {
+    console.log(buildRunReport(summary, "text"));
+  } catch {
+    console.warn("运行报告生成失败，已跳过日志输出。");
+  }
+  const summaryPath = getEnv("GITHUB_STEP_SUMMARY");
+  if (summaryPath) {
+    try {
+      appendFileSync(summaryPath, `${buildActionsSummary(summary)}\n\n`, "utf8");
+    } catch {
+      console.warn("无法写入 GitHub Actions Job Summary，已跳过。");
+    }
+  }
 }
 
 async function sendTelegramNotification(summary) {
@@ -830,21 +1012,33 @@ async function sendTelegramNotification(summary) {
   console.log("Telegram 通知发送成功。");
 }
 
+function missingSummary() {
+  return {
+    ...buildDefaultSummary(),
+    status: "failed",
+    startedAt: null,
+    errorMessage: "主任务未生成运行摘要，可能在依赖安装或浏览器初始化前失败；签到、抽奖和兑换结果均未确认。"
+  };
+}
+
 function readRecordedSummary() {
   const summaryPath = getSummaryPath();
 
-  if (!existsSync(summaryPath)) {
-    return {
-      status: "failed",
-      checkIn: null,
-      lottery: null,
-      points: null,
-      errorMessage: "主任务失败，且未找到运行摘要文件。"
-    };
-  }
+  if (!existsSync(summaryPath)) return missingSummary();
 
-  const payload = JSON.parse(readFileSync(summaryPath, "utf8"));
-  return payload.summary ?? payload;
+  try {
+    const payload = JSON.parse(readFileSync(summaryPath, "utf8"));
+    // CI 中只接受本轮运行的摘要，避免把上一轮遗留结果当成这次执行。
+    const runId = getEnv("GITHUB_RUN_ID");
+    if (runId && payload?.runId !== runId) {
+      return { ...missingSummary(), errorMessage: "运行摘要不属于本轮运行，已忽略旧结果；请查看 Actions 日志。" };
+    }
+    const summary = payload.summary ?? payload;
+    return summary && typeof summary === "object" ? summary : missingSummary();
+  } catch {
+    // 摘要损坏时仍要发出兜底通知，不能静默跳过。
+    return { ...missingSummary(), errorMessage: "运行摘要文件损坏，无法恢复本次结果；请查看 Actions 日志。" };
+  }
 }
 
 async function runFallbackNotification() {
@@ -854,14 +1048,17 @@ async function runFallbackNotification() {
   }
 
   const summary = readRecordedSummary();
+  summary.fallback = true;
 
-  if (summary.status !== "failed") {
+  // 业务本身成功、只是主通知失败的记录，不能在这里被改写成业务失败。
+  if (summary.status !== "failed" && summary.notification?.status !== "failed") {
     summary.status = "failed";
     summary.errorMessage ||= "GitHub Actions 主任务失败，触发 workflow 级兜底通知。";
   }
 
   await sendTelegramNotification(summary);
   await markNotificationSent();
+  writeRunReport(summary);
 }
 
 async function runWorkflowWithDependencies({
@@ -869,12 +1066,17 @@ async function runWorkflowWithDependencies({
   runCheckIn: runCheckInTask,
   runLottery: runLotteryTask,
   runRedeem: runRedeemTask,
+  readAccountSnapshot: readAccount = readAccountSnapshot,
   sendTelegramNotification: sendNotification,
   recordSummary: recordRunSummary = recordSummary,
   markNotificationSent: markSent = markNotificationSent,
-  buildDefaultSummary: buildSummary = buildDefaultSummary
+  writeRunReport: writeReport = writeRunReport,
+  buildDefaultSummary: buildSummary = buildDefaultSummary,
+  mode = "daily"
 }) {
   const summary = buildSummary();
+  summary.mode = mode;
+  summary.warnings ??= [];
   let browser;
   let context;
 
@@ -884,9 +1086,10 @@ async function runWorkflowWithDependencies({
   } catch (error) {
     summary.status = "failed";
     summary.errorMessage = error instanceof Error ? error.message : String(error);
+    summary.checkIn ??= { status: "failed", message: "签到未能确认完成" };
     summary.lottery ??= {
-      status: "failed",
-      message: "未完成"
+      status: "skipped",
+      message: "签到未完成，未执行抽奖"
     };
   }
 
@@ -897,7 +1100,7 @@ async function runWorkflowWithDependencies({
       const errorMessage = error instanceof Error ? error.message : String(error);
       summary.lottery = {
         status: "failed",
-        message: "抽奖未完成，签到已成功",
+        message: "免费抽奖未完成，签到结果见上方",
         errorMessage
       };
       console.warn(`抽奖失败，签到已完成：${errorMessage}`);
@@ -921,28 +1124,44 @@ async function runWorkflowWithDependencies({
     summary.redemption = { status: "failed", message: "浏览器未能启动，未执行兑换" };
   }
 
+  if (context) {
+    await refreshAccountSummary(context, summary, readAccount);
+  } else {
+    summary.points = null;
+    summary.warnings.push("浏览器未能启动，最终矿石余额未能核实");
+  }
+  summary.finishedAt = new Date().toISOString();
   await context?.close().catch(() => {});
   await browser?.close().catch(() => {});
 
-  await recordRunSummary(summary);
-
+  let notificationSent = false;
   try {
     await sendNotification(summary);
-    await markSent();
+    notificationSent = true;
   } catch (notificationError) {
     console.error(
       `Telegram 通知失败：${notificationError instanceof Error ? notificationError.message : String(notificationError)}`
     );
-
-    if (summary.status === "success") {
-      summary.status = "failed";
-      summary.errorMessage =
-        notificationError instanceof Error ? notificationError.message : String(notificationError);
+    // 业务结果保持原样，只记录通知状态；退出码仍为失败，交给兜底步骤补发。
+    summary.notification = { status: "failed", message: "Telegram 通知发送失败" };
+    summary.errorMessage ||= "任务已执行完毕，但 Telegram 通知发送失败；兜底步骤将重试通知。";
+  }
+  if (notificationSent) {
+    try {
+      await markSent();
+    } catch {
+      // 通知已经送达；标记写入失败只可能导致兜底重复发送一次，不能反过来判为通知失败。
+      summary.warnings.push("通知已发送，但发送标记未能写入，兜底步骤可能重复发送一次");
     }
   }
+  writeReport(summary);
+  await recordRunSummary(summary);
 
   if (summary.status !== "success") {
     throw new Error(summary.errorMessage || "任务执行失败");
+  }
+  if (summary.notification?.status === "failed") {
+    throw new Error(summary.errorMessage || "Telegram 通知发送失败");
   }
 }
 
@@ -952,10 +1171,13 @@ async function runWorkflow() {
     runCheckIn,
     runLottery,
     runRedeem,
+    readAccountSnapshot,
     sendTelegramNotification,
     recordSummary,
     markNotificationSent,
-    buildDefaultSummary
+    writeRunReport,
+    buildDefaultSummary,
+    mode: "daily"
   });
 }
 
@@ -984,10 +1206,13 @@ async function runCli() {
         summary.lottery = { status: "skipped", message: "只检查兑换，未执行抽奖" };
       },
       runRedeem,
+      readAccountSnapshot,
       sendTelegramNotification,
       recordSummary,
       markNotificationSent,
-      buildDefaultSummary
+      writeRunReport,
+      buildDefaultSummary,
+      mode: "redeem-check"
     });
   }
 
@@ -1003,6 +1228,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
 
 export {
   buildDefaultSummary,
+  buildRunReport,
   buildTelegramMessage,
   ensurePageHealthy,
   parseCookieString,
