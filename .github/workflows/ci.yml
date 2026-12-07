@@ -16,7 +16,8 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
         with:
-          node-version: "22"
+          # Node 22 的 node:test 子进程协议有已知偶发崩溃（nodejs/node#66164），24.23+ 已修复。
+          node-version: "24"
           cache: npm
       - run: npm ci
       - name: Validate workflow YAML

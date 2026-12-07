@@ -44,6 +44,8 @@ npm test
 npm run redeem:check
 ```
 
+`npm test` 建议使用 Node.js 24.23+（或 26.11+）：更早版本的 `node:test` 存在子进程协议偶发崩溃（[nodejs/node#66164](https://github.com/nodejs/node/issues/66164)），表现为 `Unable to deserialize cloned data`。CI 使用 Node 24。
+
 `redeem:check` only checks redemption conditions and sends the configured notification. It never signs in for rewards, draws a prize, or submits a redemption. Use this mode to validate credentials before enabling paid redemption.
 
 The full daily task is:
