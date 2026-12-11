@@ -9,7 +9,8 @@
     "redeem:check": "node ./scripts/juejin-checkin.mjs redeem:check",
     "activity:check": "node ./scripts/juejin-checkin.mjs activity:check",
     "notify:fallback": "node ./scripts/juejin-checkin.mjs notify:fallback",
-    "test": "node --test"
+    "test": "node --test",
+    "resign:check": "node ./scripts/juejin-checkin.mjs resign:check"
   },
   "dependencies": {
     "playwright": "^1.54.2"

@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 import { runRedemption, formatRedemptionLines } from "./juejin-redeem.mjs";
 import { runActivity, formatActivityLines } from "./juejin-activity.mjs";
+import { runResign, formatResignLines } from "./juejin-resign.mjs";
 
 const TELEGRAM_BASE_URL = "https://api.telegram.org";
 const DEFAULT_USER_AGENT =
@@ -262,6 +263,7 @@ function buildDefaultSummary() {
     checkIn: null,
     lottery: null,
     activity: null,
+    resign: null,
     redemption: null,
     points: null,
     errorMessage: ""
@@ -553,6 +555,65 @@ async function runActivityTask(context, summary) {
   summary.activity = await runActivity(context, { ensurePageHealthy });
 }
 
+async function runResignTask(context, summary) {
+  if (!parseBooleanEnv("JUEJIN_RESIGN_ENABLED", true)) {
+    summary.resign = { status: "disabled", message: "补签未启用" };
+    return;
+  }
+  const maxPointsPerCard = Number(getEnv("JUEJIN_RESIGN_MAX_POINTS") || "1000");
+  if (!Number.isSafeInteger(maxPointsPerCard) || maxPointsPerCard <= 0) {
+    throw new Error("JUEJIN_RESIGN_MAX_POINTS 必须是正整数");
+  }
+  const page = await context.newPage();
+  const query = { aid: "2608", spider: "0" };
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (url.origin !== "https://api.juejin.cn") return;
+    const uuid = url.searchParams.get("uuid");
+    if (uuid) query.uuid = uuid;
+  });
+  try {
+    await page.goto("https://juejin.cn/user/center/signin", {
+      waitUntil: "domcontentloaded", timeout: 45000
+    });
+    await page.waitForLoadState("networkidle", { timeout: 30000 }).catch(() => {});
+    await ensurePageHealthy(page, "每日签到");
+    const callApi = (pathname, body, method = body === undefined ? "GET" : "POST") => page.evaluate(
+      async ({ pathname, body, method, query }) => {
+        const url = new URL(pathname, "https://api.juejin.cn");
+        for (const [key, value] of Object.entries(query)) url.searchParams.set(key, value);
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 15000);
+        try {
+          const response = await fetch(url.href, {
+            method, credentials: "include", signal: controller.signal,
+            headers: { "Content-Type": "application/json" },
+            ...(method === "GET" ? {} : { body: JSON.stringify(body ?? {}) })
+          });
+          if (!response.ok) throw new Error();
+          const result = await response.json();
+          if (!result || typeof result.err_no !== "number") throw new Error();
+          return result;
+        } catch {
+          throw new Error("掘金接口请求未能完成或响应无效");
+        } finally {
+          clearTimeout(timer);
+        }
+      }, { pathname, body, method, query }
+    );
+    summary.resign = await runResign({
+      callApi,
+      enabled: true,
+      dryRun: parseBooleanEnv("JUEJIN_RESIGN_DRY_RUN"),
+      maxPointsPerCard
+    });
+    console.log(`补签：${summary.resign.message}`);
+    if (summary.resign.pointsSpent > 0) summary.points = null;
+  } finally {
+    await page.close().catch(() => {});
+  }
+}
+
 async function runRedeem(context, summary) {
   if (!parseBooleanEnv("JUEJIN_REDEEM_ENABLED")) {
     summary.redemption = { status: "disabled", message: "未启用福利兑换" };
@@ -761,6 +822,11 @@ function buildTelegramMessage(summary) {
   lines.push("");
   lines.push("🎰 <b>抽奖</b>");
   lines.push(...buildLotteryLines(summary));
+  if (summary.resign) {
+    lines.push("");
+    lines.push("🩹 <b>补签</b>");
+    lines.push(...formatResignLines(summary.resign));
+  }
   if (summary.activity) {
     lines.push("");
     lines.push("🔥 <b>高活日常</b>");
@@ -880,6 +946,7 @@ async function runWorkflowWithDependencies({
   runCheckIn: runCheckInTask,
   runLottery: runLotteryTask,
   runActivity: runActivityTaskDep,
+  runResign: runResignTaskDep,
   runRedeem: runRedeemTask,
   sendTelegramNotification: sendNotification,
   recordSummary: recordRunSummary = recordSummary,
@@ -913,6 +980,16 @@ async function runWorkflowWithDependencies({
         errorMessage
       };
       console.warn(`抽奖失败，签到已完成：${errorMessage}`);
+    }
+  }
+
+  // 补签失败只记录自身状态，不影响签到结果与后续任务。
+  if (context && runResignTaskDep) {
+    try {
+      await runResignTaskDep(context, summary);
+    } catch {
+      summary.resign = { status: "failed", message: "补签未能完成，不影响签到与兑换" };
+      console.warn("补签失败，已跳过，不影响签到与兑换。");
     }
   }
 
@@ -974,6 +1051,7 @@ async function runWorkflow() {
     runCheckIn,
     runLottery,
     runActivity: runActivityTask,
+    runResign: runResignTask,
     runRedeem,
     sendTelegramNotification,
     recordSummary,
@@ -984,10 +1062,10 @@ async function runWorkflow() {
 
 function parseCommand(args) {
   if (args.length === 0) return "daily";
-  if (args.length === 1 && ["notify:fallback", "redeem:check", "redeem-check", "activity:check"].includes(args[0])) {
+  if (args.length === 1 && ["notify:fallback", "redeem:check", "redeem-check", "activity:check", "resign:check"].includes(args[0])) {
     return args[0] === "redeem-check" ? "redeem:check" : args[0];
   }
-  throw new Error("未知命令；仅支持无参数、redeem:check、activity:check 或 notify:fallback");
+  throw new Error("未知命令；仅支持无参数、redeem:check、activity:check、resign:check 或 notify:fallback");
 }
 
 async function runCli() {
@@ -1009,6 +1087,9 @@ async function runCli() {
       runActivity: async (_context, summary) => {
         summary.activity = { status: "disabled", message: "只检查兑换，未执行高活日常" };
       },
+      runResign: async (_context, summary) => {
+        summary.resign = { status: "disabled", message: "只检查兑换，未执行补签" };
+      },
       runRedeem,
       sendTelegramNotification,
       recordSummary,
@@ -1024,6 +1105,30 @@ async function runCli() {
     const result = await runActivity(null, { ensurePageHealthy });
     console.log(formatActivityLines(result).join("\n"));
     return result;
+  }
+
+  if (command === "resign:check") {
+    process.env.JUEJIN_RESIGN_DRY_RUN = "true";
+    return runWorkflowWithDependencies({
+      createBrowserContext,
+      runCheckIn: async (_context, summary) => {
+        summary.checkIn = { status: "skipped", message: "只演练补签，未执行签到" };
+      },
+      runLottery: async (_context, summary) => {
+        summary.lottery = { status: "skipped", message: "只演练补签，未执行抽奖" };
+      },
+      runActivity: async (_context, summary) => {
+        summary.activity = { status: "disabled", message: "只演练补签，未执行高活日常" };
+      },
+      runResign: runResignTask,
+      runRedeem: async (_context, summary) => {
+        summary.redemption = { status: "disabled", message: "只演练补签，未执行兑换" };
+      },
+      sendTelegramNotification,
+      recordSummary,
+      markNotificationSent,
+      buildDefaultSummary
+    });
   }
 
   return runWorkflow();
