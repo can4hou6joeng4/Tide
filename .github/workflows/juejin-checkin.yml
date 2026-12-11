@@ -26,7 +26,7 @@ jobs:
   checkin:
     # 锁定与当前 Playwright 兼容的系统，避免 ubuntu-latest 升级破坏浏览器安装。
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -59,6 +59,17 @@ jobs:
           TASK_MODE: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (inputs.mode || 'daily') || 'redeem-check' }}
           JUEJIN_COOKIE: ${{ secrets.JUEJIN_COOKIE }}
           JUEJIN_USER_AGENT: ${{ vars.JUEJIN_USER_AGENT }}
+          JUEJIN_ACTIVITY_ENABLED: ${{ vars.JUEJIN_ACTIVITY_ENABLED }}
+          JUEJIN_ACTIVITY_READ_MIN: ${{ vars.JUEJIN_ACTIVITY_READ_MIN }}
+          JUEJIN_ACTIVITY_READ_MAX: ${{ vars.JUEJIN_ACTIVITY_READ_MAX }}
+          JUEJIN_ACTIVITY_LIKE_MIN: ${{ vars.JUEJIN_ACTIVITY_LIKE_MIN }}
+          JUEJIN_ACTIVITY_LIKE_MAX: ${{ vars.JUEJIN_ACTIVITY_LIKE_MAX }}
+          JUEJIN_ACTIVITY_PIN_LIKE_MIN: ${{ vars.JUEJIN_ACTIVITY_PIN_LIKE_MIN }}
+          JUEJIN_ACTIVITY_PIN_LIKE_MAX: ${{ vars.JUEJIN_ACTIVITY_PIN_LIKE_MAX }}
+          JUEJIN_ACTIVITY_COMMENT_ENABLED: ${{ vars.JUEJIN_ACTIVITY_COMMENT_ENABLED }}
+          JUEJIN_ACTIVITY_COMMENT_TEXTS: ${{ vars.JUEJIN_ACTIVITY_COMMENT_TEXTS }}
+          JUEJIN_ACTIVITY_PIN_PUBLISH_ENABLED: ${{ vars.JUEJIN_ACTIVITY_PIN_PUBLISH_ENABLED }}
+          JUEJIN_ACTIVITY_PIN_TEXTS: ${{ vars.JUEJIN_ACTIVITY_PIN_TEXTS }}
           JUEJIN_REDEEM_ENABLED: ${{ vars.JUEJIN_REDEEM_ENABLED }}
           JUEJIN_REDEEM_TARGET: ${{ vars.JUEJIN_REDEEM_TARGET }}
           JUEJIN_REDEEM_MAX_POINTS: ${{ vars.JUEJIN_REDEEM_MAX_POINTS }}

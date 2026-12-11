@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 import { runRedemption, formatRedemptionLines } from "./juejin-redeem.mjs";
+import { runActivity, formatActivityLines } from "./juejin-activity.mjs";
 
 const TELEGRAM_BASE_URL = "https://api.telegram.org";
 const DEFAULT_USER_AGENT =
@@ -260,6 +261,7 @@ function buildDefaultSummary() {
     status: "success",
     checkIn: null,
     lottery: null,
+    activity: null,
     redemption: null,
     points: null,
     errorMessage: ""
@@ -547,6 +549,10 @@ async function runLottery(context, summary) {
   }
 }
 
+async function runActivityTask(context, summary) {
+  summary.activity = await runActivity(context, { ensurePageHealthy });
+}
+
 async function runRedeem(context, summary) {
   if (!parseBooleanEnv("JUEJIN_REDEEM_ENABLED")) {
     summary.redemption = { status: "disabled", message: "未启用福利兑换" };
@@ -755,6 +761,11 @@ function buildTelegramMessage(summary) {
   lines.push("");
   lines.push("🎰 <b>抽奖</b>");
   lines.push(...buildLotteryLines(summary));
+  if (summary.activity) {
+    lines.push("");
+    lines.push("🔥 <b>高活日常</b>");
+    lines.push(...formatActivityLines(summary.activity));
+  }
   if (summary.redemption) {
     lines.push("");
     lines.push("🎁 <b>福利兑换</b>");
@@ -868,6 +879,7 @@ async function runWorkflowWithDependencies({
   createBrowserContext: createContext,
   runCheckIn: runCheckInTask,
   runLottery: runLotteryTask,
+  runActivity: runActivityTaskDep,
   runRedeem: runRedeemTask,
   sendTelegramNotification: sendNotification,
   recordSummary: recordRunSummary = recordSummary,
@@ -901,6 +913,16 @@ async function runWorkflowWithDependencies({
         errorMessage
       };
       console.warn(`抽奖失败，签到已完成：${errorMessage}`);
+    }
+  }
+
+  // 高活日常失败只记录自身状态，绝不影响签到结果与后续兑换。
+  if (context && runActivityTaskDep) {
+    try {
+      await runActivityTaskDep(context, summary);
+    } catch {
+      summary.activity = { status: "failed", message: "高活日常未能完成，不影响签到与兑换" };
+      console.warn("高活日常失败，已跳过，不影响签到与兑换。");
     }
   }
 
@@ -951,6 +973,7 @@ async function runWorkflow() {
     createBrowserContext,
     runCheckIn,
     runLottery,
+    runActivity: runActivityTask,
     runRedeem,
     sendTelegramNotification,
     recordSummary,
@@ -961,10 +984,10 @@ async function runWorkflow() {
 
 function parseCommand(args) {
   if (args.length === 0) return "daily";
-  if (args.length === 1 && ["notify:fallback", "redeem:check", "redeem-check"].includes(args[0])) {
+  if (args.length === 1 && ["notify:fallback", "redeem:check", "redeem-check", "activity:check"].includes(args[0])) {
     return args[0] === "redeem-check" ? "redeem:check" : args[0];
   }
-  throw new Error("未知命令；仅支持无参数、redeem:check 或 notify:fallback");
+  throw new Error("未知命令；仅支持无参数、redeem:check、activity:check 或 notify:fallback");
 }
 
 async function runCli() {
@@ -983,12 +1006,24 @@ async function runCli() {
       runLottery: async (_context, summary) => {
         summary.lottery = { status: "skipped", message: "只检查兑换，未执行抽奖" };
       },
+      runActivity: async (_context, summary) => {
+        summary.activity = { status: "disabled", message: "只检查兑换，未执行高活日常" };
+      },
       runRedeem,
       sendTelegramNotification,
       recordSummary,
       markNotificationSent,
       buildDefaultSummary
     });
+  }
+
+  if (command === "activity:check") {
+    // 演练模式：只打印今日计划量，不打开浏览器、不执行任何账号操作。
+    process.env.JUEJIN_ACTIVITY_ENABLED = "true";
+    process.env.JUEJIN_ACTIVITY_DRY_RUN = "true";
+    const result = await runActivity(null, { ensurePageHealthy });
+    console.log(formatActivityLines(result).join("\n"));
+    return result;
   }
 
   return runWorkflow();

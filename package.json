@@ -7,6 +7,7 @@
   "scripts": {
     "checkin": "node ./scripts/juejin-checkin.mjs",
     "redeem:check": "node ./scripts/juejin-checkin.mjs redeem:check",
+    "activity:check": "node ./scripts/juejin-checkin.mjs activity:check",
     "notify:fallback": "node ./scripts/juejin-checkin.mjs notify:fallback",
     "test": "node --test"
   },
