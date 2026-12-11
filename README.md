@@ -116,16 +116,16 @@ Telegram 中会增加如下分区（示例）：
 | 阅读文章 | 8–12 篇 | 12 | 真实打开页面、停留 25–60 秒并滚动；首页滚动加载 6 次凑够文章 |
 | 文章点赞 | 4–6 篇 | 6 | 只赞当天真正打开读过、且未赞过的文章 |
 | 沸点点赞 | 3–5 次 | 5 | 打开沸点页滚动加载 3 次、停留滚动后点赞 |
-| 评论 | 1–2 条（默认开启） | 2 | 内置技术向文案池轮换，结合所评文章标题，不同文章不同文案 |
-| 发布沸点 | 每 2–3 天 1 条（默认开启） | 1/日 | 内置技术向文案池轮换且不与上次重复 |
+| 评论 | 1–2 条（默认开启） | 2 | 按标题/标签分前端、后端、AI、工具、工程化、通用六类，每类 9 条原创观点模板与开头、提问三段随机拼接并结合标题 |
+| 发布沸点 | 每 2–3 天 1 条（默认开启） | 1/日 | 15 条原创文案轮换，按已用 hash 去重 |
 
 各行为之间有 8–25 秒随机间隔。高活日常在签到、抽奖之后、兑换之前执行；它失败只会在 Telegram 播报的「高活日常」分区显示（分区内含评论/沸点的实际/计划量），绝不影响签到结果与兑换。因阅读停留时间较长，工作流超时已放宽到 40 分钟。
 
 开启方式：在 Actions **Variables** 中设置 `JUEJIN_ACTIVITY_ENABLED=true`（本地则写入 `.env.local`）。可选变量：`JUEJIN_ACTIVITY_READ_MIN/MAX`、`JUEJIN_ACTIVITY_LIKE_MIN/MAX`、`JUEJIN_ACTIVITY_PIN_LIKE_MIN/MAX`、`JUEJIN_ACTIVITY_COMMENT_MIN/MAX`、`JUEJIN_ACTIVITY_PIN_INTERVAL_MIN/MAX_DAYS`、`JUEJIN_ACTIVITY_DWELL_MIN/MAX_SECONDS`、`JUEJIN_ACTIVITY_GAP_MIN/MAX_SECONDS`，均已在工作流中透传。
 
-评论与发沸点在总开关开启后默认开启：`JUEJIN_ACTIVITY_COMMENT_ENABLED=false` / `JUEJIN_ACTIVITY_PIN_PUBLISH_ENABLED=false` 可分别关闭。文案默认使用内置池；设置 `JUEJIN_ACTIVITY_COMMENT_TEXTS` / `JUEJIN_ACTIVITY_PIN_TEXTS`（多条以 `|` 分隔）则覆盖内置池，评论文案可用 `{title}` 占位文章标题。
+评论与发沸点在总开关开启后默认开启：`JUEJIN_ACTIVITY_COMMENT_ENABLED=false` / `JUEJIN_ACTIVITY_PIN_PUBLISH_ENABLED=false` 可分别关闭。文案默认使用内置原创池，不采集或复用其他用户的评论；设置 `JUEJIN_ACTIVITY_COMMENT_TEXTS` / `JUEJIN_ACTIVITY_PIN_TEXTS`（多条以 `|` 分隔）则覆盖内置池，评论文案可用 `{title}` 占位文章标题。
 
-沸点间隔状态保存在 `.juejin-activity-state/state.json`，记录上次发布日期 `lastPinDate` 与下次可发日期 `nextPinDate`（均为北京时间，发布后按 2–3 天随机间隔推进）；GitHub Actions 用 cache（key 含 run_id、restore-keys 前缀匹配，写法同兑换状态）跨次运行保存，间隔未到时不发布并在播报中显示下次日期。状态文件损坏时当天跳过发布沸点、其余行为照常，避免重复发布。
+高活状态保存在 `.juejin-activity-state/state.json`，记录沸点上次发布日期 `lastPinDate`、下次可发日期 `nextPinDate`（均为北京时间，发布后按 2–3 天随机间隔推进），以及近 60 天已用评论/沸点文案的 SHA-256 hash（上限 240 条，只存 hash 不存原文），生成新文案时避开已用 hash；GitHub Actions 用 cache（key 含 run_id、restore-keys 前缀匹配，写法同兑换状态）跨次运行保存，间隔未到时不发布并在播报中显示下次日期。状态文件损坏时当天跳过发布沸点、其余行为照常，避免重复发布。
 
 先演练再开启：`npm run activity:check` 只打印今日计划量（含评论/沸点计划），不打开浏览器、不执行任何账号操作。
 

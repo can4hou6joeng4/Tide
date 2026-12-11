@@ -5,8 +5,12 @@ import path from "node:path";
 import test from "node:test";
 import {
   ARTICLE_SCROLL_TIMES,
+  BUILTIN_COMMENT_TEMPLATES,
   BUILTIN_COMMENT_TEXTS,
   BUILTIN_PIN_TEXTS,
+  buildCommentText,
+  classifyArticleTopic,
+  textHash,
   PIN_SCROLL_TIMES,
   beijingDateString,
   formatActivityLines,
@@ -94,9 +98,16 @@ test("硬上限等于各最大值：阅读12、点赞6、沸点点赞5、评论2
   assert.deepEqual(planned, { read: 12, like: 6, pinLike: 5, comment: 2, pinPublish: 1 });
 });
 
-test("内置文案池各>=8条，评论池每条含{title}占位", () => {
-  assert.ok(BUILTIN_COMMENT_TEXTS.length >= 8);
-  assert.ok(BUILTIN_PIN_TEXTS.length >= 8);
+test("内置文案池：六类主题各9条观点+开头/提问，沸点15条", () => {
+  assert.deepEqual(Object.keys(BUILTIN_COMMENT_TEMPLATES),
+    ["frontend", "backend", "ai", "tools", "engineering", "general"]);
+  for (const pool of Object.values(BUILTIN_COMMENT_TEMPLATES)) {
+    assert.equal(pool.views.length, 9);
+    assert.ok(pool.openings.length >= 4);
+    assert.ok(pool.questions.length >= 4);
+  }
+  assert.equal(BUILTIN_COMMENT_TEXTS.length, 54);
+  assert.equal(BUILTIN_PIN_TEXTS.length, 15);
   for (const text of BUILTIN_COMMENT_TEXTS) assert.ok(text.includes("{title}"), text);
   assert.equal(new Set(BUILTIN_COMMENT_TEXTS).size, BUILTIN_COMMENT_TEXTS.length);
   assert.equal(new Set(BUILTIN_PIN_TEXTS).size, BUILTIN_PIN_TEXTS.length);
@@ -266,11 +277,11 @@ test("沸点间隔未到不发，message 显示下次日期，状态不被改写
   assert.equal(driver.calls.filter(([name]) => name === "publishPin").length, 0);
   assert.match(result.message, /发布沸点 0\/0 条（下次 2026-12-13）/);
   const state = JSON.parse(await readFile(stateFile, "utf8"));
-  assert.deepEqual(state, {
-    lastPinDate: "2026-12-10",
-    nextPinDate: "2026-12-13",
-    lastPinTextIndex: 0
-  });
+  assert.equal(state.lastPinDate, "2026-12-10");
+  assert.equal(state.nextPinDate, "2026-12-13");
+  assert.equal(state.lastPinTextIndex, 0);
+  assert.equal(state.usedTextHashes.length, 1);
+  assert.equal(state.usedTextHashes[0].kind, "comment");
 });
 
 test("沸点到达间隔日发布，间隔取 2 天时下次日期正确保存", async (t) => {
@@ -306,6 +317,60 @@ test("当天已发沸点时即使 nextPinDate 写错也不重复发", async (t) 
   });
   assert.equal(result.counts.pinPublish, 0);
   assert.equal(driver.calls.filter(([name]) => name === "publishPin").length, 0);
+});
+
+test("按标题与标签分类主题，无法识别时归通用", () => {
+  assert.equal(classifyArticleTopic({ title: "React 组件性能优化" }), "frontend");
+  assert.equal(classifyArticleTopic({ title: "一次线上排查", tags: ["MySQL", "Redis"] }), "backend");
+  assert.equal(classifyArticleTopic({ title: "RAG 检索质量提升" }), "ai");
+  assert.equal(classifyArticleTopic({ title: "VSCode 调试技巧" }), "tools");
+  assert.equal(classifyArticleTopic({ title: "Kubernetes 发布与回滚" }), "engineering");
+  assert.equal(classifyArticleTopic({ title: "聊聊最近的学习方法" }), "general");
+});
+
+test("主题评论三段拼接且避开已用 hash", () => {
+  const config = parseActivityConfig({ JUEJIN_ACTIVITY_ENABLED: "true" });
+  const article = { title: "React 组件性能优化", tags: ["前端"] };
+  const first = buildCommentText(article, config, () => 0, new Set());
+  assert.ok(first.includes("React 组件性能优化"));
+  assert.ok(first.endsWith("？"));
+  let calls = 0;
+  const second = buildCommentText(article, config, () => (calls++ === 0 ? 0 : 0.5),
+    new Set([textHash(first)]));
+  assert.notEqual(second, first);
+});
+
+test("跨次运行按状态 hash 去重：自定义池避开已用文案，沸点同理", async (t) => {
+  const usedComment = "关于「React 组件性能优化」，写得很清楚";
+  const stateFile = await tempStateFile(t, {
+    usedTextHashes: [
+      { hash: textHash(usedComment), kind: "comment", date: "2026-12-10" },
+      { hash: textHash(BUILTIN_PIN_TEXTS[0]), kind: "pin", date: "2026-12-10" }
+    ]
+  });
+  const driver = fakeDriver({
+    async readArticle(id) {
+      driver.calls.push(["read", id]);
+      return { alreadyLiked: false, title: "React 组件性能优化", tags: ["前端"] };
+    }
+  });
+  const config = parseActivityConfig({
+    JUEJIN_ACTIVITY_ENABLED: "true",
+    JUEJIN_ACTIVITY_COMMENT_MIN: "1",
+    JUEJIN_ACTIVITY_COMMENT_MAX: "1",
+    JUEJIN_ACTIVITY_COMMENT_TEXTS: "关于「{title}」，写得很清楚|「{title}」这个思路受教了"
+  });
+  const result = await runActivityWithDriver(driver, config, {
+    sleep: noSleep, random: () => 0, now: NOW, stateFile
+  });
+  assert.equal(result.counts.comment, 1);
+  assert.equal(driver.calls.find(([name]) => name === "comment")[2],
+    "「React 组件性能优化」这个思路受教了");
+  assert.notEqual(driver.calls.find(([name]) => name === "publishPin")[1], BUILTIN_PIN_TEXTS[0]);
+  const state = JSON.parse(await readFile(stateFile, "utf8"));
+  assert.equal(state.usedTextHashes.length, 4);
+  assert.deepEqual(state.usedTextHashes.map((e) => e.kind),
+    ["comment", "pin", "comment", "pin"]);
 });
 
 test("formatActivityLines 转义 HTML", () => {

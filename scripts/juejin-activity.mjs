@@ -7,12 +7,14 @@
 // 发布沸点每 2–3 天 1 条（默认开启）。所有可配置量都有硬上限
 // （等于各默认值最大值，评论至多 2 条、沸点至多 1 条/日），
 // 配置写得再大也会被钳制，避免把账号推向刷量判定。
-// 评论/沸点内置技术向文案池轮换使用，评论结合文章标题；
-// env 提供文案时覆盖内置池，env 也可分别关闭评论/发沸点。
-// 沸点间隔状态保存在 .juejin-activity-state/state.json（北京时间日期），
-// GitHub Actions 用 cache 跨次运行保存。
+// 评论按文章标题/标签分前端、后端、AI、工具、工程化、通用六类，
+// 每类以原创开头、观点模板、提问三段随机拼接并结合文章标题；
+// 沸点使用 15 条原创文案。env 提供文案时覆盖内置池，也可分别关闭。
+// 沸点间隔与已用文案 hash 保存在 .juejin-activity-state/state.json，
+// GitHub Actions 用 cache 跨次运行保存，短期内避免重复文案。
 // 本模块任何失败都只反映在自身结果里，不影响签到 / 抽奖 / 兑换主流程。
 
+import { createHash } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -40,22 +42,108 @@ export const DEFAULT_ACTIVITY_STATE_FILE = path.join(
   "state.json"
 );
 
-// 内置评论池：每条都含 {title} 占位，渲染时替换为所评文章标题；
-// 同一次运行内不同文章抽到不同文案，避免复制粘贴感。
-export const BUILTIN_COMMENT_TEXTS = Object.freeze([
-  "「{title}」里拆解问题的顺序很清楚，先定位再动手这点很受用，收藏了。",
-  "读完「{title}」，感觉把原理和落地细节都讲到了，例子选得也贴切。",
-  "「{title}」这篇的思路对我很有启发，尤其是取舍部分的分析，值得反复看。",
-  "「{title}」写得很扎实，之前踩过的坑这里正好给了对照，受教了。",
-  "「{title}」的结论部分总结得干净利落，准备按这个思路在项目里试一试。",
-  "「{title}」把容易忽略的边界情况也提到了，这点在实际开发里太重要了。",
-  "看完「{title}」对这个主题的理解又完整了一层，感谢分享，点赞收藏。",
-  "「{title}」的表达很克制，没有堆概念，读起来顺畅，干货密度也高。",
-  "「{title}」里提到的排查方法很实用，下次遇到类似问题就照这个顺序来。",
-  "「{title}」这篇适合当速查手册留着，关键步骤都标注得很清楚。"
-]);
+// 内置评论池按主题组织：每类 9 条原创观点模板（均含 {title}），
+// 再与该类 4 个开头、4 个提问随机拼接，单类即有 144 种组合。
+// 分类只依据文章标题与页面标签，不采集或复用其他用户的评论。
+export const BUILTIN_COMMENT_TEMPLATES = Object.freeze({
+  frontend: Object.freeze({
+    openings: Object.freeze(["这篇前端视角很实在，", "刚好在复盘页面体验，", "组件这块最近正纠结，", "从用户感知出发看，"]),
+    views: Object.freeze([
+      "「{title}」把渲染时机和状态更新的关系讲得很具体，之前只看 API 很容易忽略这一层。",
+      "「{title}」里对组件边界的拆法很实用，状态放哪一层一下子清楚了。",
+      "读「{title}」最大的收获是先量测再优化，首屏和交互卡顿确实不能靠猜。",
+      "「{title}」把样式隔离和复用之间的取舍说透了，项目里正好能对照检查。",
+      "「{title}」对浏览器渲染流程的解释很顺，布局、绘制、合成这几步不再混在一起。",
+      "「{title}」里提到的表单状态处理很贴近真实业务，校验和提交状态确实要分开管。",
+      "「{title}」把路由与数据预取的时机讲明白了，页面切换的等待感能少很多。",
+      "「{title}」对可访问性的提醒很及时，焦点管理和语义标签平时确实容易被赶工挤掉。",
+      "「{title}」里缓存策略的例子选得好，静态资源和接口数据本来就不该用同一套规则。"
+    ]),
+    questions: Object.freeze(["你们项目里更倾向把这类状态放在组件内还是统一管理？", "线上量测时一般先看哪个指标？", "兼容旧浏览器时这套方案需要做哪些降级？", "团队里有没有把这类约定写进组件规范？"])
+  }),
+  backend: Object.freeze({
+    openings: Object.freeze(["服务端这块写得很扎实，", "刚处理完类似的接口问题，", "从稳定性角度看，", "这篇的边界意识很好，"]),
+    views: Object.freeze([
+      "「{title}」把并发冲突和幂等处理放在一起讲，顺序很对，单独看哪一个都容易漏。",
+      "「{title}」里对索引失效场景的列举很实用，慢查询排查时可以直接对照。",
+      "读「{title}」后更认同先定数据模型再写接口，字段语义含糊后面全是返工。",
+      "「{title}」把缓存穿透、击穿、雪崩分开讨论很清楚，三者的防护手段确实不同。",
+      "「{title}」对事务边界的提醒很关键，跨服务调用塞进本地事务是常见隐患。",
+      "「{title}」里限流与降级的取舍讲得克制，核心链路和非核心功能本就该分级。",
+      "「{title}」把消息重复消费的处理说透了，幂等键和状态收敛缺一不可。",
+      "「{title}」对连接池参数的解释很接地气，池子开太大反而会把数据库拖垮。",
+      "「{title}」里错误码分层的思路值得借鉴，调用方能据此决定重试还是直接提示用户。"
+    ]),
+    questions: Object.freeze(["你们线上更常用哪种幂等实现？", "压测时瓶颈一般先出现在应用层还是数据库？", "这类方案在多实例部署下需要额外注意什么？", "故障演练时会专门覆盖这个场景吗？"])
+  }),
+  ai: Object.freeze({
+    openings: Object.freeze(["AI 应用这块最近变化太快，", "刚好在评估类似方案，", "从落地成本看，", "这篇没有只谈概念，"]),
+    views: Object.freeze([
+      "「{title}」把提示词、上下文和工具调用分开讲很清楚，混在一起调优确实无从下手。",
+      "「{title}」里对检索质量的讨论很实在，向量召回之外重排和切分策略同样关键。",
+      "读「{title}」最大的提醒是先建评测集，没有量化基线，换模型全靠感觉。",
+      "「{title}」把延迟和成本一起算进方案里，这点在真实产品里绕不开。",
+      "「{title}」对幻觉兜底的处理很克制，引用来源和拒答边界都该提前设计。",
+      "「{title}」里结构化输出的约束方法很实用，下游解析稳定性会好很多。",
+      "「{title}」把智能体的状态管理讲明白了，长任务里上下文膨胀是真问题。",
+      "「{title}」对微调与提示工程的取舍分析客观，不是所有问题都值得训练模型。",
+      "「{title}」里数据清洗占的篇幅很合理，语料质量决定上限这句话不夸张。"
+    ]),
+    questions: Object.freeze(["你们评测时更看重准确率还是响应延迟？", "线上日志里会保留完整的提示词链路吗？", "模型切换时回归测试一般覆盖多少用例？", "成本超预期时通常先压缩上下文还是换小模型？"])
+  }),
+  tools: Object.freeze({
+    openings: Object.freeze(["工具选对了确实省时间，", "这类效率话题我很感兴趣，", "刚好想整理自己的工作流，", "小工具大作用，"]),
+    views: Object.freeze([
+      "「{title}」把快捷键和工作流结合起来讲，比单纯罗列功能更容易真正用起来。",
+      "「{title}」里对调试顺序的总结很实用，先缩小范围再深入细节能少走弯路。",
+      "读「{title}」后想把常用命令再梳理一遍，重复操作确实值得脚本化。",
+      "「{title}」对插件取舍的提醒很及时，装得多不等于效率高，冲突也更难排查。",
+      "「{title}」把版本管理里的协作约定讲清楚了，分支策略先统一能省很多沟通。",
+      "「{title}」里本地环境一致性的做法值得借鉴，新人入职配置最怕口口相传。",
+      "「{title}」对日志检索技巧的介绍很具体，线上排查时分秒必争。",
+      "「{title}」把编辑器配置和团队规范联系起来，这个角度比个人偏好更重要。",
+      "「{title}」里自动化检查的例子选得好，能机器判断的就别靠人工记忆。"
+    ]),
+    questions: Object.freeze(["你们团队会把这类配置统一进仓库吗？", "上手成本大概需要多久？", "和同类工具相比最明显的短板是什么？", "有没有遇到过升级后配置失效的情况？"])
+  }),
+  engineering: Object.freeze({
+    openings: Object.freeze(["工程化这块越做越觉得重要，", "从交付稳定性看，", "刚复盘完一次发布，", "这篇的清单意识很好，"]),
+    views: Object.freeze([
+      "「{title}」把流水线分阶段校验的理由讲透了，越早失败修复成本越低。",
+      "「{title}」里对可观测性的拆解很完整，日志、指标、链路追踪确实缺一不可。",
+      "读「{title}」后更认同回滚方案要提前演练，发布当天现想基本来不及。",
+      "「{title}」把测试分层和投入产出联系起来很客观，不是覆盖率数字越高越好。",
+      "「{title}」对配置管理的提醒很关键，环境差异是线上问题的高发来源。",
+      "「{title}」里容量评估的方法很实在，留余量和算成本要同时考虑。",
+      "「{title}」把代码评审的关注点排序讲清楚了，先看正确性再谈风格。",
+      "「{title}」对依赖升级节奏的建议很稳，小步跟进比攒一年大升级安全得多。",
+      "「{title}」里故障复盘只谈系统不谈个人，这一点对团队氛围很重要。"
+    ]),
+    questions: Object.freeze(["你们发布前有固定的检查清单吗？", "告警阈值一般多久复审一次？", "这类改造推进时最大的阻力是什么？", "回滚演练的频率大概是怎样的？"])
+  }),
+  general: Object.freeze({
+    openings: Object.freeze(["这篇读得很顺，", "刚好对这个主题感兴趣，", "作者的拆解顺序很好，", "先收藏再慢慢消化，"]),
+    views: Object.freeze([
+      "「{title}」先定位问题再给方案，这个顺序很受用，排查类文章都该这么写。",
+      "「{title}」把原理和落地细节都讲到了，例子选得也贴切，不悬空。",
+      "「{title}」这篇的思路很有启发，尤其是取舍部分的分析，值得反复看。",
+      "「{title}」写得很扎实，之前踩过的坑这里正好给了对照，受教了。",
+      "「{title}」的结论总结得干净利落，准备按这个思路在项目里试一试。",
+      "「{title}」把容易忽略的边界情况也提到了，这点在实际开发里太重要了。",
+      "看完「{title}」对这个主题的理解又完整了一层，感谢分享。",
+      "「{title}」的表达很克制，没有堆概念，干货密度也高。",
+      "「{title}」适合当速查手册留着，关键步骤都标注得很清楚。"
+    ]),
+    questions: Object.freeze(["实际项目里落地时有没有遇到计划外的问题？", "后续会再写一篇进阶版吗？", "有没有推荐的延伸阅读？", "这个方案在小团队里推广成本高吗？"])
+  })
+});
 
-// 内置沸点池：技术向日常笔记，轮换发布且不与上次重复。
+// 兼容既有导出：扁平化全部观点模板（6 类 × 9 条）。
+export const BUILTIN_COMMENT_TEXTS = Object.freeze(
+  Object.values(BUILTIN_COMMENT_TEMPLATES).flatMap((pool) => pool.views)
+);
+
+// 内置沸点池：15 条原创技术向日常笔记，轮换发布并按 hash 去重。
 export const BUILTIN_PIN_TEXTS = Object.freeze([
   "今日技术笔记：缓存失效比缓存命中更值得设计，过期策略和回源保护要一起考虑。",
   "复盘一个线上问题：日志里少了关键字段，排查多花了一倍时间。可观测性要在写代码时就埋好。",
@@ -66,8 +154,14 @@ export const BUILTIN_PIN_TEXTS = Object.freeze([
   "接口契约先行真的省事：字段、错误码、分页语义谈清楚，前后端联调少一半返工。",
   "上线清单又添一条：回滚方案要在发布前验证，而不是出事时现想。",
   "代码评审时多问一句「失败了会怎样」，能提前拦住不少边界问题。",
-  "监控告警的原则：宁可少而准。告警疲劳一旦形成，真正的故障也会被忽略。"
+  "监控告警的原则：宁可少而准。告警疲劳一旦形成，真正的故障也会被忽略。",
+  "今天整理了一遍常用命令别名，重复三次以上的操作就值得脚本化，省下的都是专注力。",
+  "性能优化的顺序：先确认瓶颈在哪一层，再决定改代码还是改架构，顺序反了全是白忙。",
+  "写文档时把「为什么」放在「怎么做」前面，后来者改动时才知道哪些约束不能碰。",
+  "接口超时要分级：核心链路宁可快速失败给兜底，非核心功能慢慢重试也没关系。",
+  "复盘习惯：每个线上问题都留一句根因和一条防复发动作，攒起来就是团队的经验库。"
 ]);
+
 
 function parseBoolean(value, defaultValue = false) {
   const normalized = String(value ?? "").trim().toLowerCase();
@@ -184,6 +278,9 @@ export function addDays(dateString, days) {
   return new Date(Date.UTC(year, month - 1, day + days)).toISOString().slice(0, 10);
 }
 
+export const USED_TEXT_HASH_LIMIT = 240;
+export const USED_TEXT_HASH_RETENTION_DAYS = 60;
+
 export function isPinDue(state, today, pinIntervalDays) {
   if (!state || (!state.lastPinDate && !state.nextPinDate)) return true;
   // 当天已发过绝不再发，即使状态里的 nextPinDate 写错。
@@ -195,7 +292,7 @@ export function isPinDue(state, today, pinIntervalDays) {
   return true;
 }
 
-async function loadPinState(stateFile) {
+async function loadActivityState(stateFile) {
   let raw;
   try {
     raw = await readFile(stateFile, "utf8");
@@ -214,8 +311,17 @@ async function loadPinState(stateFile) {
     if (Number.isInteger(parsed.lastPinTextIndex) && parsed.lastPinTextIndex >= 0) {
       state.lastPinTextIndex = parsed.lastPinTextIndex;
     }
-    // 有内容却解析不出任何有效日期，视为损坏：跳过发布而非冒重复发布风险。
-    if (Object.keys(parsed).length > 0 && !state.lastPinDate && !state.nextPinDate) {
+    if (Array.isArray(parsed.usedTextHashes)) {
+      state.usedTextHashes = parsed.usedTextHashes.filter((entry) =>
+        entry && typeof entry === "object" &&
+        /^[a-f0-9]{64}$/.test(entry.hash ?? "") &&
+        ["comment", "pin"].includes(entry.kind) &&
+        isDateString(entry.date)
+      ).slice(-USED_TEXT_HASH_LIMIT);
+    }
+    // 有内容却解析不出有效日期或文案记录，视为损坏，避免重复发布。
+    if (Object.keys(parsed).length > 0 && !state.lastPinDate && !state.nextPinDate &&
+        !(state.usedTextHashes?.length > 0)) {
       return { state: {}, corrupt: true };
     }
     return { state, corrupt: false };
@@ -224,18 +330,47 @@ async function loadPinState(stateFile) {
   }
 }
 
-async function savePinState(stateFile, state) {
+async function saveActivityState(stateFile, state) {
   await mkdir(path.dirname(stateFile), { recursive: true });
   const tmpFile = `${stateFile}.tmp`;
   await writeFile(tmpFile, `${JSON.stringify(state, null, 2)}\n`, "utf8");
   await rename(tmpFile, stateFile);
 }
 
-// ---- 文案渲染 ----
+// ---- 文案渲染与去重 ----
 
 function renderCommentText(template, title) {
   const cleanTitle = String(title ?? "").replace(/\s+/g, " ").trim().slice(0, 80);
   return template.replaceAll("{title}", cleanTitle || "这篇文章").slice(0, 500);
+}
+
+export function textHash(text) {
+  return createHash("sha256").update(String(text).replace(/\s+/g, " ").trim()).digest("hex");
+}
+
+export function pruneUsedTextHashes(entries, today) {
+  const cutoff = addDays(today, -USED_TEXT_HASH_RETENTION_DAYS);
+  return (Array.isArray(entries) ? entries : [])
+    .filter((entry) => entry?.date >= cutoff)
+    .slice(-USED_TEXT_HASH_LIMIT);
+}
+
+const TOPIC_KEYWORDS = [
+  ["ai", ["人工智能", "大模型", "机器学习", "深度学习", "神经网络", "提示词", "智能体", "向量检索", "rag", "llm", "gpt", "claude", "agent", "embedding", "prompt", "aigc", "模型训练", "模型推理"]],
+  ["frontend", ["前端", "浏览器", "组件", "样式", "小程序", "react", "vue", "angular", "svelte", "next.js", "nuxt", "vite", "webpack", "css", "html", "javascript", "typescript", "dom", "webassembly", "flutter", "移动端开发"]],
+  ["backend", ["后端", "服务端", "数据库", "微服务", "消息队列", "分布式", "高并发", "缓存", "索引", "事务", "spring", "mysql", "postgresql", "redis", "kafka", "mongodb", "elasticsearch", "golang", "java", "php", "node.js", "接口设计", "api 设计"]],
+  ["engineering", ["工程化", "持续集成", "持续部署", "运维", "监控", "可观测", "代码评审", "重构", "性能优化", "架构设计", "ci/cd", "kubernetes", "k8s", "docker", "devops", "测试", "部署", "上线", "回滚", "告警"]],
+  ["tools", ["工具", "插件", "效率", "命令行", "编辑器", "调试", "快捷键", "vscode", "git", "cli", "devtools", "开源项目", "工作流"]]
+];
+
+export function classifyArticleTopic(article = {}) {
+  const title = typeof article === "string" ? article : article.title;
+  const tags = typeof article === "string" ? [] : (article.tags ?? []);
+  const haystack = [title, ...tags].join(" ").toLowerCase();
+  for (const [topic, keywords] of TOPIC_KEYWORDS) {
+    if (keywords.some((keyword) => haystack.includes(keyword))) return topic;
+  }
+  return "general";
 }
 
 function shuffled(items, random) {
@@ -247,12 +382,41 @@ function shuffled(items, random) {
   return copy;
 }
 
-function pickPinText(texts, random, lastPinTextIndex) {
-  const indexes = texts.map((_, index) => index);
-  const candidates = texts.length > 1 && Number.isInteger(lastPinTextIndex)
-    ? indexes.filter((index) => index !== lastPinTextIndex)
-    : indexes;
-  const index = candidates[Math.floor(random() * candidates.length)] ?? 0;
+function pickRandom(items, random) {
+  return items[Math.min(items.length - 1, Math.floor(random() * items.length))];
+}
+
+// 生成一条未用过的评论：内置池按主题三段拼接；自定义池逐条渲染挑选。
+// 候选全部用过时才回退首个候选，避免小自定义池把评论功能堵死。
+export function buildCommentText(article, config, random = Math.random, usedHashes = new Set()) {
+  let fallback = "";
+  if (config.commentTextsCustom) {
+    for (const template of shuffled(config.commentTexts, random)) {
+      const text = renderCommentText(template, article?.title);
+      fallback ||= text;
+      if (!usedHashes.has(textHash(text))) return text;
+    }
+    return fallback;
+  }
+  const pool = BUILTIN_COMMENT_TEMPLATES[classifyArticleTopic(article)];
+  for (let attempt = 0; attempt < 160; attempt += 1) {
+    const text = (
+      pickRandom(pool.openings, random) +
+      renderCommentText(pickRandom(pool.views, random), article?.title) +
+      pickRandom(pool.questions, random)
+    ).slice(0, 500);
+    fallback ||= text;
+    if (!usedHashes.has(textHash(text))) return text;
+  }
+  return fallback;
+}
+
+function pickPinText(texts, random, lastPinTextIndex, usedHashes = new Set()) {
+  const indexes = shuffled(texts.map((_, index) => index), random);
+  const preferred = indexes.filter((index) =>
+    index !== lastPinTextIndex && !usedHashes.has(textHash(texts[index]))
+  );
+  const index = preferred[0] ?? indexes.find((i) => i !== lastPinTextIndex) ?? indexes[0] ?? 0;
   return { text: texts[index], index };
 }
 
@@ -274,9 +438,12 @@ export async function runActivityWithDriver(driver, config, {
   // 其余行为照常，失败只体现在高活分区。
   let pinState = {};
   let pinStateCorrupt = false;
-  if (config.pinPublishEnabled) {
-    ({ state: pinState, corrupt: pinStateCorrupt } = await loadPinState(stateFile));
+  if (config.pinPublishEnabled || config.commentEnabled) {
+    ({ state: pinState, corrupt: pinStateCorrupt } = await loadActivityState(stateFile));
   }
+  const usedTextHashes = pruneUsedTextHashes(pinState.usedTextHashes, today);
+  const usedHashSet = new Set(usedTextHashes.map((entry) => entry.hash));
+  let activityStateDirty = usedTextHashes.length !== (pinState.usedTextHashes?.length ?? 0);
   const pinDue = config.pinPublishEnabled && !pinStateCorrupt &&
     isPinDue(pinState, today, config.pinIntervalDays);
   const planned = planActivity(config, random, { pinDue });
@@ -299,7 +466,7 @@ export async function runActivityWithDriver(driver, config, {
 
   const counts = { read: 0, like: 0, pinLike: 0, comment: 0, pinPublish: 0 };
   const failures = [];
-  if (pinStateCorrupt) failures.push("沸点状态文件损坏，已跳过发布沸点");
+  if (pinStateCorrupt) failures.push("高活状态文件损坏，已跳过发布沸点");
   const gap = async () => {
     const seconds = randomInt(config.gapSeconds, random);
     if (seconds > 0) await sleep(seconds * 1000);
@@ -321,7 +488,8 @@ export async function runActivityWithDriver(driver, config, {
       readArticles.push({
         id,
         alreadyLiked: Boolean(result?.alreadyLiked),
-        title: typeof result?.title === "string" ? result.title : ""
+        title: typeof result?.title === "string" ? result.title : "",
+        tags: Array.isArray(result?.tags) ? result.tags.filter((tag) => typeof tag === "string") : []
       });
     } catch {
       failures.push("文章阅读失败");
@@ -346,14 +514,16 @@ export async function runActivityWithDriver(driver, config, {
     if (readArticles.length === 0) {
       failures.push("无可评论文章");
     } else {
-      // 不同文章抽不同文案（池子不够时才轮回），文案结合各自标题渲染。
-      const templates = shuffled(config.commentTexts, random);
       const targets = readArticles.slice(0, planned.comment);
-      for (let i = 0; i < targets.length; i += 1) {
-        const text = renderCommentText(templates[i % templates.length], targets[i].title);
+      for (const target of targets) {
+        const text = buildCommentText(target, config, random, usedHashSet);
         try {
-          await driver.commentArticle(targets[i].id, text);
+          await driver.commentArticle(target.id, text);
           counts.comment += 1;
+          const hash = textHash(text);
+          usedHashSet.add(hash);
+          usedTextHashes.push({ hash, kind: "comment", date: today });
+          activityStateDirty = true;
         } catch {
           failures.push("评论失败");
         }
@@ -381,24 +551,39 @@ export async function runActivityWithDriver(driver, config, {
   }
 
   let savedNextPinDate = nextPinDate;
+  let savedLastPinDate = pinState.lastPinDate;
+  let savedLastPinTextIndex = pinState.lastPinTextIndex;
   if (planned.pinPublish > 0) {
-    const { text, index } = pickPinText(config.pinTexts, random, pinState.lastPinTextIndex);
+    const { text, index } = pickPinText(config.pinTexts, random, pinState.lastPinTextIndex, usedHashSet);
     try {
       await driver.publishPin(text);
       counts.pinPublish += 1;
       const intervalDays = randomInt(config.pinIntervalDays, random);
+      savedLastPinDate = today;
       savedNextPinDate = addDays(today, intervalDays);
-      try {
-        await savePinState(stateFile, {
-          lastPinDate: today,
-          nextPinDate: savedNextPinDate,
-          lastPinTextIndex: index
-        });
-      } catch {
-        failures.push("沸点状态保存失败");
-      }
+      savedLastPinTextIndex = index;
+      const hash = textHash(text);
+      usedHashSet.add(hash);
+      usedTextHashes.push({ hash, kind: "pin", date: today });
+      activityStateDirty = true;
     } catch {
       failures.push("发布沸点失败");
+    }
+  }
+
+  if (activityStateDirty && !pinStateCorrupt) {
+    const stateToSave = {
+      usedTextHashes: pruneUsedTextHashes(usedTextHashes, today)
+    };
+    if (savedLastPinDate) stateToSave.lastPinDate = savedLastPinDate;
+    if (savedNextPinDate) stateToSave.nextPinDate = savedNextPinDate;
+    if (Number.isInteger(savedLastPinTextIndex)) {
+      stateToSave.lastPinTextIndex = savedLastPinTextIndex;
+    }
+    try {
+      await saveActivityState(stateFile, stateToSave);
+    } catch {
+      failures.push("高活状态保存失败");
     }
   }
 
@@ -534,15 +719,26 @@ export function createActivityDriver(context, { ensurePageHealthy } = {}) {
       await page.waitForLoadState("networkidle", { timeout: 20000 }).catch(() => {});
       if (ensurePageHealthy) await ensurePageHealthy(page);
       await dwellAndScroll(page, dwellMs);
-      const { bodyText, title } = await page.evaluate(() => {
+      const { bodyText, title, tags } = await page.evaluate(() => {
         const heading = document.querySelector("h1")?.innerText || "";
         const fallback = (document.title || "").replace(/\s*[-|]\s*掘金.*$/, "");
+        const tagTexts = new Set();
+        for (const anchor of document.querySelectorAll('a[href*="/tag/"]')) {
+          const text = (anchor.innerText || "").replace(/\s+/g, " ").trim();
+          if (text && text.length <= 40) tagTexts.add(text);
+        }
+        const keywords = document.querySelector('meta[name="keywords"]')?.content || "";
+        for (const keyword of keywords.split(/[,，]/)) {
+          const text = keyword.trim();
+          if (text && text.length <= 40) tagTexts.add(text);
+        }
         return {
           bodyText: document.body?.innerText || "",
-          title: (heading || fallback).replace(/\s+/g, " ").trim().slice(0, 80)
+          title: (heading || fallback).replace(/\s+/g, " ").trim().slice(0, 80),
+          tags: [...tagTexts].slice(0, 12)
         };
       });
-      return { alreadyLiked: bodyText.includes("已赞"), title };
+      return { alreadyLiked: bodyText.includes("已赞"), title, tags };
     },
     likeArticle: (id) => digg(id, 2),
     async listPinIds({ dwellMs }) {
