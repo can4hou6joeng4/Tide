@@ -7,3 +7,4 @@ debug/
 juejin-run-summary.json
 .telegram-notification-sent
 .juejin-redeem-state/
+.juejin-activity-state/

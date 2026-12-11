@@ -26,7 +26,7 @@ jobs:
   checkin:
     # 锁定与当前 Playwright 兼容的系统，避免 ubuntu-latest 升级破坏浏览器安装。
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 40
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -50,6 +50,15 @@ jobs:
           restore-keys: |
             tide-redeem-v1-
 
+      # 沸点间隔状态（lastPinDate/nextPinDate，北京时间），与兑换状态同样的 cache 写法。
+      - name: Restore activity state
+        uses: actions/cache/restore@v4
+        with:
+          path: .juejin-activity-state/
+          key: tide-activity-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            tide-activity-v1-
+
       - name: Install Playwright browser
         run: npx playwright install --with-deps chromium
 
@@ -66,10 +75,20 @@ jobs:
           JUEJIN_ACTIVITY_LIKE_MAX: ${{ vars.JUEJIN_ACTIVITY_LIKE_MAX }}
           JUEJIN_ACTIVITY_PIN_LIKE_MIN: ${{ vars.JUEJIN_ACTIVITY_PIN_LIKE_MIN }}
           JUEJIN_ACTIVITY_PIN_LIKE_MAX: ${{ vars.JUEJIN_ACTIVITY_PIN_LIKE_MAX }}
+          JUEJIN_ACTIVITY_DWELL_MIN_SECONDS: ${{ vars.JUEJIN_ACTIVITY_DWELL_MIN_SECONDS }}
+          JUEJIN_ACTIVITY_DWELL_MAX_SECONDS: ${{ vars.JUEJIN_ACTIVITY_DWELL_MAX_SECONDS }}
+          JUEJIN_ACTIVITY_GAP_MIN_SECONDS: ${{ vars.JUEJIN_ACTIVITY_GAP_MIN_SECONDS }}
+          JUEJIN_ACTIVITY_GAP_MAX_SECONDS: ${{ vars.JUEJIN_ACTIVITY_GAP_MAX_SECONDS }}
+          # 评论/发沸点默认开启，Variable 填 false 可关闭；文案留空用内置池。
           JUEJIN_ACTIVITY_COMMENT_ENABLED: ${{ vars.JUEJIN_ACTIVITY_COMMENT_ENABLED }}
+          JUEJIN_ACTIVITY_COMMENT_MIN: ${{ vars.JUEJIN_ACTIVITY_COMMENT_MIN }}
+          JUEJIN_ACTIVITY_COMMENT_MAX: ${{ vars.JUEJIN_ACTIVITY_COMMENT_MAX }}
           JUEJIN_ACTIVITY_COMMENT_TEXTS: ${{ vars.JUEJIN_ACTIVITY_COMMENT_TEXTS }}
           JUEJIN_ACTIVITY_PIN_PUBLISH_ENABLED: ${{ vars.JUEJIN_ACTIVITY_PIN_PUBLISH_ENABLED }}
+          JUEJIN_ACTIVITY_PIN_INTERVAL_MIN_DAYS: ${{ vars.JUEJIN_ACTIVITY_PIN_INTERVAL_MIN_DAYS }}
+          JUEJIN_ACTIVITY_PIN_INTERVAL_MAX_DAYS: ${{ vars.JUEJIN_ACTIVITY_PIN_INTERVAL_MAX_DAYS }}
           JUEJIN_ACTIVITY_PIN_TEXTS: ${{ vars.JUEJIN_ACTIVITY_PIN_TEXTS }}
+          JUEJIN_ACTIVITY_DRY_RUN: ${{ vars.JUEJIN_ACTIVITY_DRY_RUN }}
           JUEJIN_RESIGN_ENABLED: ${{ vars.JUEJIN_RESIGN_ENABLED }}
           JUEJIN_RESIGN_MAX_POINTS: ${{ vars.JUEJIN_RESIGN_MAX_POINTS }}
           JUEJIN_REDEEM_ENABLED: ${{ vars.JUEJIN_REDEEM_ENABLED }}
@@ -94,6 +113,18 @@ jobs:
         with:
           path: .juejin-redeem-state/
           key: tide-redeem-v1-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # 活动未开启/尚未发沸点时状态目录可能不存在，先建空目录避免 cache/save 报错。
+      - name: Ensure activity state directory
+        if: always() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (inputs.mode || 'daily') == 'daily'
+        run: mkdir -p .juejin-activity-state
+
+      - name: Save activity state
+        if: always() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (inputs.mode || 'daily') == 'daily'
+        uses: actions/cache/save@v4
+        with:
+          path: .juejin-activity-state/
+          key: tide-activity-v1-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Send fallback Telegram notification
         if: failure()

@@ -21,7 +21,7 @@ Tide 每天计划于北京时间 09:14 执行掘金签到、免费抽奖，以�
 
 - ⚓ **每日签到** — 自动完成掘金每日签到,已签过会识别并跳过
 - 🎰 **免费抽奖** — 仅在当天有免费次数时抽,不消耗矿石;抽奖失败不影响签到结果
-- 🔥 **高活日常（可选，默认关闭）** — 克制拟人的阅读/点赞/沸点互动，量有硬上限；失败不影响签到与兑换
+- 🔥 **高活日常（可选，总开关默认关闭）** — 开启后每日阅读 8–12 篇、点赞/评论/沸点互动按拟人节奏执行，量有硬上限；失败不影响签到与兑换
 - 🩹 **补签（默认开启）** — 检测近 30 天漏签，补签卡不足时先以矿石兑换（常规 500/张，上限可配）再逐日补签；失败不影响签到与兑换
 - 🎁 **福利兑换** — 检查指定奖品库存、资格、价格与地址后再兑换；成功一次后停止，结果未知时当天不再重试
 - 📣 **Telegram 播报** — 签到、抽奖与兑换结果分区显示；支持群组话题、HTML 转义与运行详情链接
@@ -107,23 +107,27 @@ Telegram 中会增加如下分区（示例）：
 
 ## 高活日常（可选）
 
-掘金官方公告说明：部分商品的兑换资格综合参考用户在社区的真实参与情况，活跃度综合阅读、点赞、评论、发布沸点、发布文章等行为，具体算法与分值不公开，目的是避免刷量；上月的活跃情况决定本月的兑换资格。因此本模块刻意采用克制、拟人的低量节奏，并对所有可配置量设置硬上限——配置写得再大也会被钳制。它只能帮助维持日常参与，**不保证**获得高活跃资格。
+掘金官方公告说明：部分商品的兑换资格综合参考用户在社区的真实参与情况，活跃度综合阅读、点赞、评论、发布沸点、发布文章等行为，具体算法与分值不公开，目的是避免刷量；上月的活跃情况决定本月的兑换资格。因此本模块按拟人节奏执行，并对所有可配置量设置硬上限（等于下表各最大值）——配置写得再大也会被钳制。它只能帮助维持日常参与，**不保证**获得高活跃资格。
 
-默认量（开启后）：
+默认量（总开关开启后）：
 
 | 行为 | 每日量 | 硬上限 | 说明 |
 | --- | --- | --- | --- |
-| 阅读文章 | 3–5 篇 | 5 | 真实打开页面、停留 20–45 秒并滚动 |
-| 文章点赞 | 1–2 篇 | 2 | 只赞当天真正打开读过、且未赞过的文章 |
-| 沸点点赞 | 0–1 次 | 2 | 打开沸点页停留滚动后点赞 |
-| 评论 | 关闭 | 1 | 需显式开启，且只使用你自己提供的文案 |
-| 发布沸点 | 关闭 | 1 | 需显式开启，且只使用你自己提供的文案 |
+| 阅读文章 | 8–12 篇 | 12 | 真实打开页面、停留 25–60 秒并滚动；首页滚动加载 6 次凑够文章 |
+| 文章点赞 | 4–6 篇 | 6 | 只赞当天真正打开读过、且未赞过的文章 |
+| 沸点点赞 | 3–5 次 | 5 | 打开沸点页滚动加载 3 次、停留滚动后点赞 |
+| 评论 | 1–2 条（默认开启） | 2 | 内置技术向文案池轮换，结合所评文章标题，不同文章不同文案 |
+| 发布沸点 | 每 2–3 天 1 条（默认开启） | 1/日 | 内置技术向文案池轮换且不与上次重复 |
 
-各行为之间有 8–25 秒随机间隔。高活日常在签到、抽奖之后、兑换之前执行；它失败只会在 Telegram 播报的「高活日常」分区显示，绝不影响签到结果与兑换。
+各行为之间有 8–25 秒随机间隔。高活日常在签到、抽奖之后、兑换之前执行；它失败只会在 Telegram 播报的「高活日常」分区显示（分区内含评论/沸点的实际/计划量），绝不影响签到结果与兑换。因阅读停留时间较长，工作流超时已放宽到 40 分钟。
 
-开启方式：在 Actions **Variables** 中设置 `JUEJIN_ACTIVITY_ENABLED=true`（本地则写入 `.env.local`）。可选变量：`JUEJIN_ACTIVITY_READ_MIN/MAX`、`JUEJIN_ACTIVITY_LIKE_MIN/MAX`、`JUEJIN_ACTIVITY_PIN_LIKE_MIN/MAX`、`JUEJIN_ACTIVITY_DWELL_MIN/MAX_SECONDS`、`JUEJIN_ACTIVITY_GAP_MIN/MAX_SECONDS`。评论与发沸点分别用 `JUEJIN_ACTIVITY_COMMENT_ENABLED` + `JUEJIN_ACTIVITY_COMMENT_TEXTS`（多条以 `|` 分隔）、`JUEJIN_ACTIVITY_PIN_PUBLISH_ENABLED` + `JUEJIN_ACTIVITY_PIN_TEXTS` 开启；不提供文案时即使开启也不会发布，避免垃圾内容。
+开启方式：在 Actions **Variables** 中设置 `JUEJIN_ACTIVITY_ENABLED=true`（本地则写入 `.env.local`）。可选变量：`JUEJIN_ACTIVITY_READ_MIN/MAX`、`JUEJIN_ACTIVITY_LIKE_MIN/MAX`、`JUEJIN_ACTIVITY_PIN_LIKE_MIN/MAX`、`JUEJIN_ACTIVITY_COMMENT_MIN/MAX`、`JUEJIN_ACTIVITY_PIN_INTERVAL_MIN/MAX_DAYS`、`JUEJIN_ACTIVITY_DWELL_MIN/MAX_SECONDS`、`JUEJIN_ACTIVITY_GAP_MIN/MAX_SECONDS`，均已在工作流中透传。
 
-先演练再开启：`npm run activity:check` 只打印今日计划量，不打开浏览器、不执行任何账号操作。
+评论与发沸点在总开关开启后默认开启：`JUEJIN_ACTIVITY_COMMENT_ENABLED=false` / `JUEJIN_ACTIVITY_PIN_PUBLISH_ENABLED=false` 可分别关闭。文案默认使用内置池；设置 `JUEJIN_ACTIVITY_COMMENT_TEXTS` / `JUEJIN_ACTIVITY_PIN_TEXTS`（多条以 `|` 分隔）则覆盖内置池，评论文案可用 `{title}` 占位文章标题。
+
+沸点间隔状态保存在 `.juejin-activity-state/state.json`，记录上次发布日期 `lastPinDate` 与下次可发日期 `nextPinDate`（均为北京时间，发布后按 2–3 天随机间隔推进）；GitHub Actions 用 cache（key 含 run_id、restore-keys 前缀匹配，写法同兑换状态）跨次运行保存，间隔未到时不发布并在播报中显示下次日期。状态文件损坏时当天跳过发布沸点、其余行为照常，避免重复发布。
+
+先演练再开启：`npm run activity:check` 只打印今日计划量（含评论/沸点计划），不打开浏览器、不执行任何账号操作。
 
 ## Telegram 配置
 
