@@ -52,7 +52,7 @@ cron 09:14 (UTC+8) ─▶ GitHub Actions ─▶ Playwright 无头 Chromium(带�
 3. 新建仓库 Secret:`JUEJIN_COOKIE`,粘贴浏览器登录掘金后的完整 Cookie(也接受只填裸 `sessionid` 值,脚本会自动补齐前缀)。
 4. 如需 Telegram 通知,再新增两个 Secret:`TELEGRAM_BOT_TOKEN`、`TELEGRAM_CHAT_ID`。
 5. 群组话题场景可在 `Variables` 里新增 `TELEGRAM_MESSAGE_THREAD_ID`;需要自定义浏览器标识时再新增 `JUEJIN_USER_AGENT`。
-6. 进入 `Actions -> Juejin Daily Automation`，先选择 `redeem-check` 验证兑换检查与通知；此模式不签到、不抽奖、不提交兑换。选择 `daily` 则执行全部任务。定时任务使用 `daily`。
+6. 进入 `Actions -> Juejin Daily Automation`，先选择 `redeem-check` 验证兑换检查与通知；此模式不签到、不抽奖、不提交兑换。选择 `daily` 则执行全部任务。定时任务使用 `daily`。**手动补跑必须显式选择 `daily`**，默认的 `redeem-check` 不签到。同一天（北京时间）已有成功的 `daily` run 时，后续 `daily` run 会被同日去重守卫自动跳过。
 7. 需要启用实际兑换时，在 Actions **Variables** 中配置 `JUEJIN_REDEEM_ENABLED=true`，并确认当前收货地址，详见下文。
 
 ## 环境变量
