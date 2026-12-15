@@ -10,7 +10,10 @@
     "activity:check": "node ./scripts/juejin-checkin.mjs activity:check",
     "notify:fallback": "node ./scripts/juejin-checkin.mjs notify:fallback",
     "test": "node --test --test-concurrency=1",
-    "resign:check": "node ./scripts/juejin-checkin.mjs resign:check"
+    "resign:check": "node ./scripts/juejin-checkin.mjs resign:check",
+    "checkin:segment": "node ./scripts/juejin-checkin.mjs checkin",
+    "activity:midday": "node ./scripts/juejin-checkin.mjs midday",
+    "activity:evening": "node ./scripts/juejin-checkin.mjs evening"
   },
   "dependencies": {
     "playwright": "^1.54.2"

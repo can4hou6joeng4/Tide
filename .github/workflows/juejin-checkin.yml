@@ -1,19 +1,24 @@
 name: Juejin Daily Automation
-# run-name 标记模式：schedule 无 inputs 按 daily；手动补跑必须显式选 daily（默认 redeem-check 只检查、不签到）。
-run-name: Juejin ${{ inputs.mode || 'daily' }} (${{ github.event_name }})
+# run-name 标记模式：schedule 无 inputs 按 checkin 兜底签到；三段式由外部触发
+# 分别选 checkin/midday/evening；手动全量补跑显式选 daily（默认 redeem-check 只检查）。
+run-name: Juejin ${{ inputs.mode || 'checkin' }} (${{ github.event_name }})
 
 on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "redeem-check 只检查兑换；daily 执行全部每日任务"
+        description: "checkin 凌晨签到段；midday/evening 高活分段；daily 全量补跑；redeem-check 只检查兑换"
         type: choice
         options:
           - redeem-check
+          - checkin
+          - midday
+          - evening
           - daily
         default: redeem-check
   schedule:
-    # 09:14 Asia/Shanghai；GitHub 定时调度可能延迟，不保证抢到每日库存。
+    # 09:14 Asia/Shanghai 兜底：仅 checkin 签到段（同日去重防与外部触发重复），
+    # 不再全量执行高活，避免与午间/晚间分段叠加。GitHub 调度可能延迟。
     - cron: "14 1 * * *"
 
 permissions:
@@ -21,26 +26,27 @@ permissions:
   actions: write
 
 concurrency:
-  group: juejin-${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (inputs.mode || 'daily') || 'redeem-check' }}
+  group: juejin-${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (inputs.mode || 'checkin') || 'redeem-check' }}
   cancel-in-progress: false
 
 jobs:
   checkin:
     # 锁定与当前 Playwright 兼容的系统，避免 ubuntu-latest 升级破坏浏览器安装。
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
-      # 同日去重：外部触发与 GitHub schedule 同日都跑时，后到者跳过，避免重复签到/高活。
-      # concurrency 已串行 daily run，故后到者启动时先到者必已完成；仅成功 daily 拦截，失败可重试。
+      # 同日同模式去重：外部触发与 GitHub schedule 同日同模式都跑时，后到者跳过。
+      # concurrency 按模式串行，故后到者启动时先到者必已完成；仅成功 run 拦截，失败可重试。
       # redeem-check 不拦截；API 查询失败时放行（漏签代价高于重复），仅打警告。
+      # 高活分段另有状态文件去重（已完成分段跳过），双层防重复。
       - name: Same-day daily dedup guard
         id: guard
         env:
           GH_TOKEN: ${{ github.token }}
-          TASK_MODE: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (inputs.mode || 'daily') || 'redeem-check' }}
+          TASK_MODE: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (inputs.mode || 'checkin') || 'redeem-check' }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          if [ "$TASK_MODE" != "daily" ]; then
+          if [ "$TASK_MODE" = "redeem-check" ]; then
             echo "skip=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -65,9 +71,19 @@ jobs:
                   created = datetime.fromisoformat(r["created_at"].replace("Z", "+00:00")).astimezone(tz).date()
                   if created != today:
                       continue
-                  # 新 run 靠 run-name 识别；旧 schedule run 无模式标记，本身即 daily。
-                  if (r.get("display_title") or "").startswith("Juejin daily") or r.get("event") == "schedule":
-                      msg = f"今日（Asia/Shanghai {today}）已有成功的 daily run #{r.get('run_number')}（{r.get('html_url')}），本次跳过，避免重复签到/高活。"
+                  # 靠 run-name 识别同模式；旧 schedule run 无模式标记，按 daily/checkin 兜底计。
+                  title = r.get("display_title") or ""
+                  mode = os.environ["TASK_MODE"]
+                  same_mode = title.startswith(f"Juejin {mode} ") or title == f"Juejin {mode}"
+                  # 全量与分段互斥：任一分段已成功则 daily 不再全量叠加；
+                  # daily 已成功则分段不再执行。缺段补跑请显式选缺失的模式。
+                  if mode == "daily" and (title.startswith("Juejin midday") or title.startswith("Juejin evening")):
+                      same_mode = True
+                  if mode in ("midday", "evening") and title.startswith("Juejin daily"):
+                      same_mode = True
+                  legacy = r.get("event") == "schedule" and mode in ("daily", "checkin") and not title.startswith("Juejin ")
+                  if same_mode or legacy:
+                      msg = f"今日（Asia/Shanghai {today}）已有成功的 {mode} run #{r.get('run_number')}（{r.get('html_url')}），本次跳过，避免重复执行。"
                       print(msg)
                       with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
                           f.write(msg + "\n")
@@ -78,6 +94,24 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
               f.write(f"skip={'true' if skip else 'false'}\n")
           PY
+
+      # 随机偏移：午间/晚间分段随机等待 0-20 分钟，签到段 0-3 分钟，
+      # 避免每天在完全相同分钟执行。去重守卫已先行，等待不影响防重复。
+      - name: Random jitter
+        if: steps.guard.outputs.skip != 'true'
+        env:
+          TASK_MODE: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (inputs.mode || 'checkin') || 'redeem-check' }}
+        run: |
+          case "$TASK_MODE" in
+            midday|evening) max=1200 ;;
+            checkin) max=180 ;;
+            *) max=0 ;;
+          esac
+          if [ "$max" -gt 0 ]; then
+            delay=$((RANDOM % (max + 1)))
+            echo "随机偏移等待 ${delay}s（模式 $TASK_MODE）"
+            sleep "$delay"
+          fi
 
       - name: Checkout repository
         if: steps.guard.outputs.skip != 'true'
@@ -123,7 +157,7 @@ jobs:
         if: steps.guard.outputs.skip != 'true'
         env:
           # 非默认分支只允许检查，避免分支隔离的缓存造成重复扣矿石。
-          TASK_MODE: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (inputs.mode || 'daily') || 'redeem-check' }}
+          TASK_MODE: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (inputs.mode || 'checkin') || 'redeem-check' }}
           JUEJIN_COOKIE: ${{ secrets.JUEJIN_COOKIE }}
           JUEJIN_USER_AGENT: ${{ vars.JUEJIN_USER_AGENT }}
           JUEJIN_ACTIVITY_ENABLED: ${{ vars.JUEJIN_ACTIVITY_ENABLED }}
@@ -161,12 +195,15 @@ jobs:
           case "$TASK_MODE" in
             redeem-check) npm run redeem:check ;;
             daily) npm run checkin ;;
+            checkin) npm run checkin:segment ;;
+            midday) npm run activity:midday ;;
+            evening) npm run activity:evening ;;
             *) exit 2 ;;
           esac
 
       # 结果未知时同样保存当天的尝试记录，不在通知失败后再次购买。
       - name: Save redemption state
-        if: always() && steps.guard.outputs.skip != 'true' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (inputs.mode || 'daily') == 'daily'
+        if: always() && steps.guard.outputs.skip != 'true' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (inputs.mode || 'checkin') != 'redeem-check'
         uses: actions/cache/save@v4
         with:
           path: .juejin-redeem-state/
@@ -174,11 +211,11 @@ jobs:
 
       # 活动未开启/尚未发沸点时状态目录可能不存在，先建空目录避免 cache/save 报错。
       - name: Ensure activity state directory
-        if: always() && steps.guard.outputs.skip != 'true' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (inputs.mode || 'daily') == 'daily'
+        if: always() && steps.guard.outputs.skip != 'true' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (inputs.mode || 'checkin') != 'redeem-check'
         run: mkdir -p .juejin-activity-state
 
       - name: Save activity state
-        if: always() && steps.guard.outputs.skip != 'true' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (inputs.mode || 'daily') == 'daily'
+        if: always() && steps.guard.outputs.skip != 'true' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (inputs.mode || 'checkin') != 'redeem-check'
         uses: actions/cache/save@v4
         with:
           path: .juejin-activity-state/

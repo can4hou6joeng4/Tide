@@ -416,3 +416,55 @@ test("Telegram 播报包含高活日常分区及评论/沸点实际与计划", (
   assert.match(message, /阅读 10\/10 篇/);
   assert.match(message, /评论 2\/2 条，发布沸点 1\/1 条/);
 });
+
+import { splitActivityPlan } from "../scripts/juejin-activity.mjs";
+import { parseCommand } from "../scripts/juejin-checkin.mjs";
+
+test("三段式拆分：两段之和等于全天总量，评论/沸点归晚间", () => {
+  const daily = { read: 11, like: 5, pinLike: 4, comment: 2, pinPublish: 1 };
+  const { midday, evening } = splitActivityPlan(daily);
+  assert.deepEqual(midday, { read: 6, like: 3, pinLike: 2, comment: 0, pinPublish: 0 });
+  assert.deepEqual(evening, { read: 5, like: 2, pinLike: 2, comment: 2, pinPublish: 1 });
+  for (const key of Object.keys(daily)) assert.equal(midday[key] + evening[key], daily[key]);
+});
+
+test("三段式执行：午间+晚间总量不变、文章不重读、重复分段跳过", async (t) => {
+  const stateFile = await tempStateFile(t);
+  const config = parseActivityConfig({ JUEJIN_ACTIVITY_ENABLED: "true" });
+  const midDriver = fakeDriver();
+  const mid = await runActivityWithDriver(midDriver, config, {
+    sleep: noSleep, random: () => 0.999, now: NOW, stateFile, segment: "midday"
+  });
+  assert.equal(mid.status, "success");
+  assert.deepEqual(mid.dailyPlanned, { read: 12, like: 6, pinLike: 5, comment: 2, pinPublish: 1 });
+  assert.deepEqual(mid.counts, { read: 6, like: 3, pinLike: 3, comment: 0, pinPublish: 0 });
+
+  const eveDriver = fakeDriver();
+  const eve = await runActivityWithDriver(eveDriver, config, {
+    sleep: noSleep, random: () => 0, now: NOW, stateFile, segment: "evening"
+  });
+  assert.equal(eve.status, "success");
+  assert.deepEqual(eve.counts, { read: 6, like: 3, pinLike: 2, comment: 2, pinPublish: 1 });
+  const midRead = new Set(midDriver.calls.filter(([n]) => n === "read").map(([, id]) => id));
+  for (const [, id] of eveDriver.calls.filter(([n]) => n === "read")) {
+    assert.ok(!midRead.has(id), `文章 ${id} 被两段重复阅读`);
+  }
+  for (const key of Object.keys(mid.dailyPlanned)) {
+    assert.equal(mid.counts[key] + eve.counts[key], mid.dailyPlanned[key], key);
+  }
+
+  const againDriver = fakeDriver();
+  const again = await runActivityWithDriver(againDriver, config, {
+    sleep: noSleep, random: () => 0, now: NOW, stateFile, segment: "evening"
+  });
+  assert.equal(again.status, "skipped");
+  assert.equal(againDriver.calls.length, 0);
+});
+
+test("parseCommand 支持三段式模式", () => {
+  assert.equal(parseCommand([]), "daily");
+  assert.equal(parseCommand(["checkin"]), "checkin");
+  assert.equal(parseCommand(["midday"]), "midday");
+  assert.equal(parseCommand(["evening"]), "evening");
+  assert.throws(() => parseCommand(["nope"]));
+});

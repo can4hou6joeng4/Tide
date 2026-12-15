@@ -551,8 +551,8 @@ async function runLottery(context, summary) {
   }
 }
 
-async function runActivityTask(context, summary) {
-  summary.activity = await runActivity(context, { ensurePageHealthy });
+async function runActivityTask(context, summary, segment = "full") {
+  summary.activity = await runActivity(context, { ensurePageHealthy, segment });
 }
 
 async function runResignTask(context, summary) {
@@ -951,7 +951,8 @@ async function runWorkflowWithDependencies({
   sendTelegramNotification: sendNotification,
   recordSummary: recordRunSummary = recordSummary,
   markNotificationSent: markSent = markNotificationSent,
-  buildDefaultSummary: buildSummary = buildDefaultSummary
+  buildDefaultSummary: buildSummary = buildDefaultSummary,
+  shouldNotify = () => true
 }) {
   const summary = buildSummary();
   let browser;
@@ -1026,8 +1027,12 @@ async function runWorkflowWithDependencies({
   await recordRunSummary(summary);
 
   try {
-    await sendNotification(summary);
-    await markSent();
+    if (shouldNotify(summary)) {
+      await sendNotification(summary);
+      await markSent();
+    } else {
+      console.log("本分段正常完成，按三段式约定不发送 Telegram 通知。");
+    }
   } catch (notificationError) {
     console.error(
       `Telegram 通知失败：${notificationError instanceof Error ? notificationError.message : String(notificationError)}`
@@ -1062,10 +1067,10 @@ async function runWorkflow() {
 
 function parseCommand(args) {
   if (args.length === 0) return "daily";
-  if (args.length === 1 && ["notify:fallback", "redeem:check", "redeem-check", "activity:check", "resign:check"].includes(args[0])) {
+  if (args.length === 1 && ["notify:fallback", "redeem:check", "redeem-check", "activity:check", "resign:check", "checkin", "midday", "evening"].includes(args[0])) {
     return args[0] === "redeem-check" ? "redeem:check" : args[0];
   }
-  throw new Error("未知命令；仅支持无参数、redeem:check、activity:check、resign:check 或 notify:fallback");
+  throw new Error("未知命令；仅支持无参数（daily 全量）、checkin、midday、evening、redeem:check、activity:check、resign:check 或 notify:fallback");
 }
 
 async function runCli() {
@@ -1128,6 +1133,51 @@ async function runCli() {
       recordSummary,
       markNotificationSent,
       buildDefaultSummary
+    });
+  }
+
+  // 三段式第一段：只签到/抽奖/补签/兑换，高活留给午间与晚间分段。
+  if (command === "checkin") {
+    return runWorkflowWithDependencies({
+      createBrowserContext,
+      runCheckIn,
+      runLottery,
+      runActivity: async (_context, summary) => {
+        summary.activity = { status: "disabled", message: "三段式：高活由午间/晚间分段执行" };
+      },
+      runResign: runResignTask,
+      runRedeem,
+      sendTelegramNotification,
+      recordSummary,
+      markNotificationSent,
+      buildDefaultSummary
+    });
+  }
+
+  // 三段式第二/三段：只执行高活分段（总量计划落状态文件，两段之和不变），
+  // 正常完成不发 Telegram，仅 partial/failed 时通知，避免一天三条播报。
+  if (command === "midday" || command === "evening") {
+    const segment = command;
+    return runWorkflowWithDependencies({
+      createBrowserContext,
+      runCheckIn: async (_context, summary) => {
+        summary.checkIn = { status: "skipped", message: `三段式${segment === "midday" ? "午间" : "晚间"}分段，未执行签到` };
+      },
+      runLottery: async (_context, summary) => {
+        summary.lottery = { status: "skipped", message: "分段执行，未执行抽奖" };
+      },
+      runActivity: (context, summary) => runActivityTask(context, summary, segment),
+      runResign: async (_context, summary) => {
+        summary.resign = { status: "disabled", message: "分段执行，未执行补签" };
+      },
+      runRedeem: async (_context, summary) => {
+        summary.redemption = { status: "disabled", message: "分段执行，未执行兑换" };
+      },
+      sendTelegramNotification,
+      recordSummary,
+      markNotificationSent,
+      buildDefaultSummary,
+      shouldNotify: (summary) => ["partial", "failed"].includes(summary.activity?.status)
     });
   }
 

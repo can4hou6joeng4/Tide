@@ -13,7 +13,7 @@
 
 ## 为什么叫 Tide
 
-Tide 每天计划于北京时间 09:14 执行掘金签到、免费抽奖，以及可选的福利兑换，并把结果播报到 Telegram。GitHub Actions 定时任务可能延迟，不适合需要精确卡点的抢兑。
+Tide 采用三段式节奏：凌晨约 00:10 外部触发 `checkin` 段（签到、免费抽奖、补签、福利兑换），午间与晚间外部触发 `midday`/`evening` 高活分段（全天总量计划落状态文件，两段之和不变，含 0–20 分钟随机偏移），结果播报到 Telegram（高活分段正常完成不播报，异常才通知）。GitHub schedule 09:14 仅作 `checkin` 兜底。GitHub Actions 定时任务可能延迟，不适合需要精确卡点的抢兑。
 
 相关项目：[Buoy](https://github.com/can4hou6joeng4/Buoy) —— AnyRouter 多账号自动签到。
 
@@ -52,7 +52,7 @@ cron 09:14 (UTC+8) ─▶ GitHub Actions ─▶ Playwright 无头 Chromium(带�
 3. 新建仓库 Secret:`JUEJIN_COOKIE`,粘贴浏览器登录掘金后的完整 Cookie(也接受只填裸 `sessionid` 值,脚本会自动补齐前缀)。
 4. 如需 Telegram 通知,再新增两个 Secret:`TELEGRAM_BOT_TOKEN`、`TELEGRAM_CHAT_ID`。
 5. 群组话题场景可在 `Variables` 里新增 `TELEGRAM_MESSAGE_THREAD_ID`;需要自定义浏览器标识时再新增 `JUEJIN_USER_AGENT`。
-6. 进入 `Actions -> Juejin Daily Automation`，先选择 `redeem-check` 验证兑换检查与通知；此模式不签到、不抽奖、不提交兑换。选择 `daily` 则执行全部任务。定时任务使用 `daily`。**手动补跑必须显式选择 `daily`**，默认的 `redeem-check` 不签到。同一天（北京时间）已有成功的 `daily` run 时，后续 `daily` run 会被同日去重守卫自动跳过。
+6. 进入 `Actions -> Juejin Daily Automation`，先选择 `redeem-check` 验证兑换检查与通知；此模式不签到、不抽奖、不提交兑换。选择 `daily` 则全量执行全部任务（手动补跑用）。三段式分别选择 `checkin`/`midday`/`evening`；定时任务使用 `checkin` 兜底。默认的 `redeem-check` 不签到。同一天（北京时间）同模式已有成功 run 时后续同模式 run 会被去重守卫跳过；`daily` 与高活分段互斥，任一分段已成功则 `daily` 不再全量叠加，缺段补跑请显式选择缺失模式。
 7. 需要启用实际兑换时，在 Actions **Variables** 中配置 `JUEJIN_REDEEM_ENABLED=true`，并确认当前收货地址，详见下文。
 
 ## 环境变量
@@ -119,7 +119,7 @@ Telegram 中会增加如下分区（示例）：
 | 评论 | 1–2 条（默认开启） | 2 | 按标题/标签分前端、后端、AI、工具、工程化、通用六类，每类 9 条原创观点模板与开头、提问三段随机拼接并结合标题 |
 | 发布沸点 | 每 2–3 天 1 条（默认开启） | 1/日 | 15 条原创文案轮换，按已用 hash 去重 |
 
-各行为之间有 8–25 秒随机间隔。高活日常在签到、抽奖之后、兑换之前执行；它失败只会在 Telegram 播报的「高活日常」分区显示（分区内含评论/沸点的实际/计划量），绝不影响签到结果与兑换。因阅读停留时间较长，工作流超时已放宽到 40 分钟。
+各行为之间有 8–25 秒随机间隔。三段式下高活拆午间/晚间两段：全天总量计划在首个分段生成并落状态文件，阅读/点赞/沸点点赞对半拆分，评论与发沸点归晚间，两段之和恒等于全天总量；已完成分段与已读文章同日去重，重复触发直接跳过。它失败只会在 Telegram 播报的「高活日常」分区显示（分段正常完成不播报），绝不影响签到结果与兑换。工作流超时 60 分钟（含随机偏移等待）。
 
 开启方式：在 Actions **Variables** 中设置 `JUEJIN_ACTIVITY_ENABLED=true`（本地则写入 `.env.local`）。可选变量：`JUEJIN_ACTIVITY_READ_MIN/MAX`、`JUEJIN_ACTIVITY_LIKE_MIN/MAX`、`JUEJIN_ACTIVITY_PIN_LIKE_MIN/MAX`、`JUEJIN_ACTIVITY_COMMENT_MIN/MAX`、`JUEJIN_ACTIVITY_PIN_INTERVAL_MIN/MAX_DAYS`、`JUEJIN_ACTIVITY_DWELL_MIN/MAX_SECONDS`、`JUEJIN_ACTIVITY_GAP_MIN/MAX_SECONDS`，均已在工作流中透传。
 
@@ -142,7 +142,7 @@ https://api.telegram.org/bot<你的BOT_TOKEN>/getUpdates
 
 ## 调度时间与 keepalive
 
-工作流默认 cron 为 `14 1 * * *`(UTC),即北京时间每天 `09:14`;修改 `.github/workflows/juejin-checkin.yml` 里的 `schedule` 即可调整。
+工作流默认 cron 为 `14 1 * * *`(UTC),即北京时间每天 `09:14` 的 `checkin` 兜底；三段式外部触发（约 00:10 / 午间 / 晚间）由仓库外定时任务手动 dispatch 对应模式。
 
 GitHub 会自动停用超过 60 天没有提交的仓库中的定时任务。Tide 在每次运行结束时(无论成败)调用 workflow enable API 重置这个计时器,因此长期没有新提交也不会停摆。
 
