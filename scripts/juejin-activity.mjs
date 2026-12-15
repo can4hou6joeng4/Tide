@@ -13,6 +13,8 @@
 // 沸点间隔与已用文案 hash 保存在 .juejin-activity-state/state.json，
 // GitHub Actions 用 cache 跨次运行保存，短期内避免重复文案。
 // 本模块任何失败都只反映在自身结果里，不影响签到 / 抽奖 / 兑换主流程。
+// 三段式：全天总量计划在首个分段生成并落状态文件，午间/晚间各执行一半
+// （评论与发沸点归晚间），已完成分段与已读文章 ID 同日去重，总量不变。
 
 import { createHash } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
@@ -261,6 +263,57 @@ export function planActivity(config, random = Math.random, { pinDue = true } = {
   };
 }
 
+// 全天总量拆午间/晚间两段：阅读/点赞/沸点点赞对半（午间取 ceil），
+// 评论与发沸点全部归晚间。两段之和恒等于全天计划，总量不变。
+export function splitActivityPlan(planned) {
+  const half = (n) => Math.ceil(n / 2);
+  const midday = {
+    read: half(planned.read),
+    like: half(planned.like),
+    pinLike: half(planned.pinLike),
+    comment: 0,
+    pinPublish: 0
+  };
+  const evening = {
+    read: planned.read - midday.read,
+    like: planned.like - midday.like,
+    pinLike: planned.pinLike - midday.pinLike,
+    comment: planned.comment,
+    pinPublish: planned.pinPublish
+  };
+  return { midday, evening };
+}
+
+function sanitizePlan(value) {
+  if (!value || typeof value !== "object") return null;
+  const plan = {};
+  for (const key of ["read", "like", "pinLike", "comment", "pinPublish"]) {
+    if (!Number.isInteger(value[key]) || value[key] < 0) return null;
+    plan[key] = Math.min(value[key], CAPS[key]);
+  }
+  return plan;
+}
+
+function sanitizeSegmentDay(value) {
+  if (!value || typeof value !== "object" || !isDateString(value.date)) return null;
+  const planned = sanitizePlan(value.planned);
+  const midday = sanitizePlan(value.midday);
+  const evening = sanitizePlan(value.evening);
+  if (!planned || !midday || !evening) return null;
+  return {
+    date: value.date,
+    planned,
+    midday,
+    evening,
+    completed: Array.isArray(value.completed)
+      ? [...new Set(value.completed.filter((v) => ["midday", "evening"].includes(v)))]
+      : [],
+    readArticleIds: Array.isArray(value.readArticleIds)
+      ? [...new Set(value.readArticleIds.filter((v) => /^\d+$/.test(String(v))).map(String))].slice(0, CAPS.read)
+      : []
+  };
+}
+
 // ---- 沸点间隔状态（北京时间） ----
 
 export function beijingDateString(now = new Date()) {
@@ -319,9 +372,11 @@ async function loadActivityState(stateFile) {
         isDateString(entry.date)
       ).slice(-USED_TEXT_HASH_LIMIT);
     }
+    const segmentDay = sanitizeSegmentDay(parsed.segmentDay);
+    if (segmentDay) state.segmentDay = segmentDay;
     // 有内容却解析不出有效日期或文案记录，视为损坏，避免重复发布。
     if (Object.keys(parsed).length > 0 && !state.lastPinDate && !state.nextPinDate &&
-        !(state.usedTextHashes?.length > 0)) {
+        !(state.usedTextHashes?.length > 0) && !state.segmentDay) {
       return { state: {}, corrupt: true };
     }
     return { state, corrupt: false };
@@ -427,8 +482,12 @@ export async function runActivityWithDriver(driver, config, {
   sleep = defaultSleep,
   log = console.log,
   now = new Date(),
-  stateFile = config.stateFile || DEFAULT_ACTIVITY_STATE_FILE
+  stateFile = config.stateFile || DEFAULT_ACTIVITY_STATE_FILE,
+  segment = "full"
 } = {}) {
+  if (!["full", "midday", "evening"].includes(segment)) {
+    throw new Error(`未知高活分段：${segment}`);
+  }
   if (!config.enabled) {
     return { status: "disabled", message: "未启用高活日常", counts: null, planned: null };
   }
@@ -438,7 +497,7 @@ export async function runActivityWithDriver(driver, config, {
   // 其余行为照常，失败只体现在高活分区。
   let pinState = {};
   let pinStateCorrupt = false;
-  if (config.pinPublishEnabled || config.commentEnabled) {
+  if (config.pinPublishEnabled || config.commentEnabled || segment !== "full") {
     ({ state: pinState, corrupt: pinStateCorrupt } = await loadActivityState(stateFile));
   }
   const usedTextHashes = pruneUsedTextHashes(pinState.usedTextHashes, today);
@@ -446,20 +505,55 @@ export async function runActivityWithDriver(driver, config, {
   let activityStateDirty = usedTextHashes.length !== (pinState.usedTextHashes?.length ?? 0);
   const pinDue = config.pinPublishEnabled && !pinStateCorrupt &&
     isPinDue(pinState, today, config.pinIntervalDays);
-  const planned = planActivity(config, random, { pinDue });
+  const dailyPlanned = planActivity(config, random, { pinDue });
   const nextPinDate = isDateString(pinState.nextPinDate) ? pinState.nextPinDate : null;
+  // 三段式：同日首个分段生成全天计划并拆分落盘，后续分段复用同一计划，
+  // 两段之和等于全天总量；已完成分段直接跳过，防重复点赞/评论。
+  let segmentDay = null;
+  let planned = dailyPlanned;
+  if (segment !== "full") {
+    if (pinStateCorrupt) {
+      return {
+        status: "failed",
+        message: "高活状态文件损坏，分段执行已跳过，避免重复互动",
+        counts: { read: 0, like: 0, pinLike: 0, comment: 0, pinPublish: 0 },
+        planned: { read: 0, like: 0, pinLike: 0, comment: 0, pinPublish: 0 },
+        segment, nextPinDate
+      };
+    }
+    segmentDay = pinState.segmentDay?.date === today ? pinState.segmentDay : null;
+    if (!segmentDay) {
+      const split = splitActivityPlan(dailyPlanned);
+      segmentDay = {
+        date: today, planned: dailyPlanned,
+        midday: split.midday, evening: split.evening,
+        completed: [], readArticleIds: []
+      };
+    }
+    planned = segmentDay[segment];
+    if (segmentDay.completed.includes(segment)) {
+      return {
+        status: "skipped",
+        message: `今日${segment === "midday" ? "午间" : "晚间"}分段已完成，跳过避免重复互动`,
+        counts: { read: 0, like: 0, pinLike: 0, comment: 0, pinPublish: 0 },
+        planned, segment, dailyPlanned: segmentDay.planned, nextPinDate
+      };
+    }
+  }
 
   if (config.dryRun) {
     return {
       status: "dry_run",
       message:
-        `演练模式：计划阅读 ${planned.read} 篇、点赞 ${planned.like} 篇、沸点点赞 ${planned.pinLike} 次、` +
+        `演练模式${segment === "full" ? "" : `（${segment === "midday" ? "午间" : "晚间"}分段）`}：计划阅读 ${planned.read} 篇、点赞 ${planned.like} 篇、沸点点赞 ${planned.pinLike} 次、` +
         `评论 ${planned.comment} 条、发布沸点 ${planned.pinPublish} 条` +
         (config.pinPublishEnabled && !pinDue && nextPinDate ? `（沸点下次 ${nextPinDate}）` : "") +
         (pinStateCorrupt ? "（沸点状态文件损坏，将跳过发布）" : "") +
         "，未执行任何账号操作",
       counts: { read: 0, like: 0, pinLike: 0, comment: 0, pinPublish: 0 },
       planned,
+      segment,
+      ...(segmentDay ? { dailyPlanned: segmentDay.planned } : {}),
       nextPinDate
     };
   }
@@ -475,7 +569,10 @@ export async function runActivityWithDriver(driver, config, {
 
   let articleIds = [];
   try {
-    articleIds = shuffled(await driver.listArticleIds(), random).slice(0, planned.read);
+    const alreadyRead = new Set(segmentDay?.readArticleIds ?? []);
+    articleIds = shuffled(await driver.listArticleIds(), random)
+      .filter((id) => !alreadyRead.has(String(id)))
+      .slice(0, planned.read);
   } catch {
     failures.push("文章列表获取失败");
   }
@@ -571,10 +668,21 @@ export async function runActivityWithDriver(driver, config, {
     }
   }
 
+  if (segmentDay) {
+    // 无论本段成败都标记完成：已执行的点赞/评论不可重跑，失败不靠重复补量。
+    segmentDay.completed = [...new Set([...segmentDay.completed, segment])];
+    segmentDay.readArticleIds = [...new Set([
+      ...segmentDay.readArticleIds,
+      ...readArticles.map((a) => String(a.id))
+    ])].slice(0, CAPS.read);
+    activityStateDirty = true;
+  }
   if (activityStateDirty && !pinStateCorrupt) {
     const stateToSave = {
       usedTextHashes: pruneUsedTextHashes(usedTextHashes, today)
     };
+    if (segmentDay) stateToSave.segmentDay = segmentDay;
+    else if (pinState.segmentDay) stateToSave.segmentDay = pinState.segmentDay;
     if (savedLastPinDate) stateToSave.lastPinDate = savedLastPinDate;
     if (savedNextPinDate) stateToSave.nextPinDate = savedNextPinDate;
     if (Number.isInteger(savedLastPinTextIndex)) {
@@ -590,6 +698,7 @@ export async function runActivityWithDriver(driver, config, {
   const done = counts.read + counts.like + counts.pinLike + counts.comment + counts.pinPublish;
   const status = failures.length === 0 ? "success" : done > 0 ? "partial" : "failed";
   const message =
+    (segment === "full" ? "" : `${segment === "midday" ? "午间" : "晚间"}分段：`) +
     `阅读 ${counts.read}/${planned.read} 篇，点赞 ${counts.like}/${planned.like} 篇，` +
     `沸点点赞 ${counts.pinLike}/${planned.pinLike} 次，` +
     `评论 ${counts.comment}/${planned.comment} 条，` +
@@ -599,7 +708,11 @@ export async function runActivityWithDriver(driver, config, {
       : "") +
     (failures.length > 0 ? `；${[...new Set(failures)].join("、")}` : "");
   log(`高活日常：${message}`);
-  return { status, message, counts, planned, nextPinDate: savedNextPinDate };
+  return {
+    status, message, counts, planned, segment,
+    ...(segmentDay ? { dailyPlanned: segmentDay.planned } : {}),
+    nextPinDate: savedNextPinDate
+  };
 }
 
 // 浏览器驱动：复用每日任务已登录的 Playwright context。
@@ -787,15 +900,16 @@ export async function runActivity(context, {
   sleep,
   log,
   now,
-  stateFile
+  stateFile,
+  segment = "full"
 } = {}) {
   const config = parseActivityConfig(env);
   if (!config.enabled || config.dryRun) {
-    return runActivityWithDriver(null, config, { random, sleep, log, now, stateFile });
+    return runActivityWithDriver(null, config, { random, sleep, log, now, stateFile, segment });
   }
   const driver = createActivityDriver(context, { ensurePageHealthy });
   try {
-    return await runActivityWithDriver(driver, config, { random, sleep, log, now, stateFile });
+    return await runActivityWithDriver(driver, config, { random, sleep, log, now, stateFile, segment });
   } finally {
     await driver.close();
   }
@@ -815,7 +929,8 @@ const STATUS_ICONS = {
   partial: "⚠️",
   failed: "❌",
   disabled: "⏭️",
-  dry_run: "🧪"
+  dry_run: "🧪",
+  skipped: "⏭️"
 };
 
 export function formatActivityLines(result) {
