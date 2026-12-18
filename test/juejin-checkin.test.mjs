@@ -132,6 +132,51 @@ test("runWorkflowWithDependencies keeps check-in success when only lottery fails
   assert.equal(notificationSentMarked, true);
 });
 
+test("runWorkflowWithDependencies keeps success when Telegram notification fails", async () => {
+  const summaryRecords = [];
+  let notificationSentMarked = false;
+
+  await runWorkflowWithDependencies({
+    createBrowserContext: async () => ({
+      browser: {
+        close: async () => {}
+      },
+      context: {
+        close: async () => {}
+      }
+    }),
+    runCheckIn: async (_context, summary) => {
+      summary.checkIn = {
+        status: "success",
+        message: "签到成功：本次 +1 矿石",
+        data: { incr_point: 1 },
+        counts: { cont_count: 1469 }
+      };
+      summary.points = 464350;
+    },
+    runLottery: async (_context, summary) => {
+      summary.lottery = {
+        status: "success",
+        message: "免费抽奖成功：96 矿石"
+      };
+    },
+    sendTelegramNotification: async () => {
+      throw new Error("fetch failed");
+    },
+    recordSummary: async (summary) => {
+      summaryRecords.push(structuredClone(summary));
+    },
+    markNotificationSent: async () => {
+      notificationSentMarked = true;
+    },
+    buildDefaultSummary
+  });
+
+  assert.equal(summaryRecords.length, 1);
+  assert.equal(summaryRecords[0].status, "success");
+  assert.equal(notificationSentMarked, false);
+});
+
 test("buildTelegramMessage includes lottery failure details", () => {
   const message = buildTelegramMessage({
     status: "success",
