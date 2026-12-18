@@ -1034,15 +1034,11 @@ async function runWorkflowWithDependencies({
       console.log("本分段正常完成，按三段式约定不发送 Telegram 通知。");
     }
   } catch (notificationError) {
-    console.error(
-      `Telegram 通知失败：${notificationError instanceof Error ? notificationError.message : String(notificationError)}`
+    // 通知只是播报：发送失败只记 warning，不改核心业务成败，
+    // 避免签到成功却被标 failure 并触发 workflow 级兜底通知。
+    console.warn(
+      `Telegram 通知发送失败（不影响任务结果）：${notificationError instanceof Error ? notificationError.message : String(notificationError)}`
     );
-
-    if (summary.status === "success") {
-      summary.status = "failed";
-      summary.errorMessage =
-        notificationError instanceof Error ? notificationError.message : String(notificationError);
-    }
   }
 
   if (summary.status !== "success") {
